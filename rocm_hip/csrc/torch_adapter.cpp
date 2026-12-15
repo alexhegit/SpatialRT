@@ -1,6 +1,7 @@
 // Copyright 2026 The SpatialRT Team. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 #include <torch/extension.h>
+#include <torch/version.h>
 #include <c10/hip/HIPGuard.h>
 #include <c10/hip/HIPCachingAllocator.h>
 #include <c10/hip/HIPStream.h>
@@ -18,11 +19,18 @@
 namespace {
 using torch::Tensor;
 
-// PyTorch ROCm hipify-v2 keeps DeviceGuard/Stream/Allocator symbols under
-// c10::cuda inside the c10/hip headers. Local HIP* aliases keep the call-site
-// markers stable for the fail-closed contract checks below.
+// PyTorch ROCm 2.14+ hipify-v2 keeps DeviceGuard/Stream/Allocator symbols
+// under c10::cuda inside the c10/hip headers. Older ROCm releases expose the
+// HIP-named symbols under c10::hip. Keep the MI300X hipify-v2 path primary and
+// retain a source-compatible fallback for the qualified MI210 software stack.
+#if TORCH_VERSION_MAJOR > 2 || \
+    (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR >= 14)
 using HIPGuard = c10::cuda::CUDAGuard;
 using HIPStream = c10::cuda::CUDAStream;
+#else
+using HIPGuard = c10::hip::HIPGuard;
+using HIPStream = c10::hip::HIPStream;
+#endif
 
 #if defined(SPATIALRT_QUALIFICATION_INSTRUMENTATION)
 // Qualification-only counters. Production builds contain neither this state nor
@@ -143,7 +151,12 @@ bool byte_ranges_overlap(const TensorByteRange& left,
 }
 
 void record(const Tensor& t, const HIPStream& stream) {
+#if TORCH_VERSION_MAJOR > 2 || \
+    (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR >= 14)
     c10::cuda::CUDACachingAllocator::recordStream(t.storage().data_ptr(), stream);
+#else
+    c10::hip::HIPCachingAllocator::recordStream(t.storage().data_ptr(), stream);
+#endif
 }
 
 Tensor render_lightfield_rgbd_out_trusted(

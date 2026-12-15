@@ -54,6 +54,28 @@ def test_build_is_portable_and_dependency_minimal() -> None:
         assert forbidden not in setup
 
 
+def test_torch_adapter_preserves_mi300x_hipify_v2_and_legacy_rocm_abis() -> None:
+    adapter = _text("csrc/torch_adapter.cpp")
+    selector = (
+        "#if TORCH_VERSION_MAJOR > 2 || \\\n"
+        "    (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR >= 14)"
+    )
+    guard_branch = f"""{selector}
+using HIPGuard = c10::cuda::CUDAGuard;
+using HIPStream = c10::cuda::CUDAStream;
+#else
+using HIPGuard = c10::hip::HIPGuard;
+using HIPStream = c10::hip::HIPStream;
+#endif"""
+    allocator_branch = f"""{selector}
+    c10::cuda::CUDACachingAllocator::recordStream(t.storage().data_ptr(), stream);
+#else
+    c10::hip::HIPCachingAllocator::recordStream(t.storage().data_ptr(), stream);
+#endif"""
+    assert guard_branch in adapter
+    assert allocator_branch in adapter
+
+
 def test_native_and_package_versions_are_consistently_v0_1_0() -> None:
     header = _text("csrc/splitspace_kernels_hip.h")
     kernel = _text("csrc/splitspace_kernels_hip.hip")
