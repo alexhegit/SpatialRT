@@ -1,0 +1,57 @@
+{
+  "head": "28400f383ffee4aa33267f81dda06679547587c7",
+  "qualification": false,
+  "device": "AMD Instinct MI300X VF",
+  "torch": "2.14.1+rocm7.2",
+  "hip": "7.2.53211",
+  "cases": [
+    {
+      "batch": 256,
+      "height": 128,
+      "width": 128,
+      "iters": 100,
+      "median_ms": 0.5835,
+      "p5_ms": 0.5797,
+      "p95_ms": 0.5874,
+      "min_ms": 0.5777,
+      "max_ms": 0.597,
+      "fps_median": 438722.0,
+      "memory_allocated_start": 327734784,
+      "memory_allocated_end": 327734784,
+      "memory_flat": true,
+      "out_finite": true
+    },
+    {
+      "batch": 1024,
+      "height": 128,
+      "width": 128,
+      "iters": 100,
+      "median_ms": 2.2039,
+      "p5_ms": 2.1999,
+      "p95_ms": 2.2075,
+      "min_ms": 2.1982,
+      "max_ms": 2.2096,
+      "fps_median": 464626.3,
+      "memory_allocated_start": 1236598272,
+      "memory_allocated_end": 1236598272,
+      "memory_flat": true,
+      "out_finite": true
+    },
+    {
+      "batch": 1024,
+      "height": 120,
+      "width": 160,
+      "iters": 100,
+      "median_ms": 2.1689,
+      "p5_ms": 2.1625,
+      "p95_ms": 2.1761,
+      "min_ms": 2.1603,
+      "max_ms": 2.1858,
+      "fps_median": 472124.1,
+      "memory_allocated_start": 1528167936,
+      "memory_allocated_end": 1528167936,
+      "memory_flat": true,
+      "out_finite": true
+    }
+  ]
+}

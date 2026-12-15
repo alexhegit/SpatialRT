@@ -1,0 +1,26 @@
+{
+  "head": "28400f383ffee4aa33267f81dda06679547587c7",
+  "runs": [
+    {
+      "median_ms": 2.2037,
+      "fps_median": 464672.9
+    },
+    {
+      "median_ms": 2.204,
+      "fps_median": 464616.3
+    },
+    {
+      "median_ms": 2.2043,
+      "fps_median": 464549.0
+    }
+  ],
+  "pooled_60": {
+    "median_ms": 2.204,
+    "fps_median": 464609.8,
+    "min_ms": 2.1988,
+    "max_ms": 2.2283
+  },
+  "vs_a75c992_prior_mi300x_anchor_ms": 2.204,
+  "vs_mi210_controlled_anchor_ms": 10.138,
+  "speedup_vs_mi210_controlled": 4.6
+}

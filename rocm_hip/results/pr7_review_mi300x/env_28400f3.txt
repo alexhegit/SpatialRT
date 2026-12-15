@@ -1,0 +1,30 @@
+===== BIND HEAD =====
+28400f383ffee4aa33267f81dda06679547587c7
+===== DATE =====
+Tue Dec 15 10:56:07 PM UTC 2026
+===== TORCH =====
+2.14.1+rocm7.2
+7.2.53211
+AMD Instinct MI300X VF
+===== ROCM-SMI =====
+
+
+============================ ROCm System Management Interface ============================
+====================================== Product Info ======================================
+GPU[0]		: Card Series: 		AMD Instinct MI300X VF
+GPU[0]		: Card Model: 		0x74b5
+GPU[0]		: Card Vendor: 		Advanced Micro Devices, Inc. [AMD/ATI]
+GPU[0]		: Card SKU: 		M3000100
+GPU[0]		: Subsystem ID: 	0x74a1
+GPU[0]		: Device Rev: 		0x00
+GPU[0]		: Node ID: 		1
+GPU[0]		: GUID: 		21947
+GPU[0]		: GFX Version: 		gfx942
+==========================================================================================
+================================== End of ROCm SMI Log ===================================
+===== HIPCC =====
+HIP version: 7.17.26434-0000000
+AMD clang version 24.0.0git (https://github.com/ROCm/llvm-project.git bdc35841c97ff51400273b91d7bc05c96e19c2d9)
+Target: x86_64-unknown-linux-gnu
+Thread model: posix
+InstalledDir: /opt/rocm/core-10.2/lib/llvm/bin
