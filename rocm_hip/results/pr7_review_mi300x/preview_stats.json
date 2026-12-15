@@ -1,0 +1,29 @@
+{
+  "device": "AMD Instinct MI300X VF",
+  "sku": "MI300X",
+  "arch": "gfx942",
+  "resolution": [
+    128,
+    128
+  ],
+  "rgb_min": [
+    0.1568603515625,
+    0.25,
+    0.35009765625
+  ],
+  "rgb_mean": [
+    0.18382486701011658,
+    0.3230680227279663,
+    0.6254656314849854
+  ],
+  "rgb_max": [
+    0.89990234375,
+    0.6591796875,
+    0.85009765625
+  ],
+  "depth_min": 0.9990234375,
+  "depth_mean": 3.206427574157715,
+  "depth_max": 4.0,
+  "rgb_path": "/tmp/spatialrt_pr7_review_evidence/preview/preview_rgb.png",
+  "depth_path": "/tmp/spatialrt_pr7_review_evidence/preview/preview_depth.png"
+}

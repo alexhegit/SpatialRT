@@ -1,6 +1,9 @@
 # Copyright 2026 The SpatialRT Team. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""MI210 execution gates for the standalone Mode-B HIP backend."""
+"""Instinct hardware execution gates for the standalone Mode-B HIP backend.
+
+Historically named for MI210; the matrix also qualifies MI300X/gfx942.
+"""
 
 from __future__ import annotations
 
@@ -15,7 +18,7 @@ from pathlib import Path
 
 import pytest
 import torch
-from rocm_hip_fixture import make_fixture, make_workspaces
+from rocm_hip_fixture import make_fixture, make_workspaces, resolve_hip_target
 
 from rocm_hip import SplitSpaceHipSensor, ensure_spatialrt_hip_lib
 from rocm_hip import backend as hip_backend
@@ -25,13 +28,19 @@ os.environ["SPATIALRT_HIP_QUALIFICATION"] = "1"
 
 pytestmark = pytest.mark.skipif(torch.version.hip is None, reason="requires PyTorch ROCm")
 
+HIP_SKU, HIP_ARCH = (
+    resolve_hip_target(torch.cuda.get_device_name(0))
+    if torch.version.hip is not None
+    else ("", "")
+)
+
 
 @pytest.fixture(scope="module", autouse=True)
 def _load_extension():
     if torch.version.hip is not None:
-        root = Path(__file__).resolve().parents[1] / "rocm_hip"
-        os.environ["CMAKE_HIP_ARCHITECTURES"] = "gfx90a"
-        os.environ["PYTORCH_ROCM_ARCH"] = "gfx90a"
+        root = Path(__file__).resolve().parents[1]
+        os.environ["CMAKE_HIP_ARCHITECTURES"] = HIP_ARCH
+        os.environ["PYTORCH_ROCM_ARCH"] = HIP_ARCH
         for directory in (root / "build", root / "_lib", root / "_include"):
             shutil.rmtree(directory, ignore_errors=True)
         for extension in root.glob("_C*.so"):
@@ -43,8 +52,8 @@ def _load_extension():
         extension = next(root.glob("_C*.so"))
         stamp_path = root / hip_backend._STAMP_NAME
         stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
-        assert stamp == hip_backend._build_fingerprint(root, "gfx90a")
-        assert stamp["inputs"]["architecture"]["effective"] == "gfx90a"
+        assert stamp == hip_backend._build_fingerprint(root, HIP_ARCH)
+        assert stamp["inputs"]["architecture"]["effective"] == HIP_ARCH
         assert stamp["inputs"]["build_options"]["SPATIALRT_HIP_QUALIFICATION"] == "1"
         mtimes = {
             path: path.stat().st_mtime_ns
@@ -102,7 +111,7 @@ def upstream_cameras_and_link_poses():
 
 
 def test_mi210_build_import_smoke_and_batch_matrix():
-    assert "MI210" in torch.cuda.get_device_name(0)
+    assert HIP_SKU in torch.cuda.get_device_name(0)
     path = ensure_spatialrt_hip_lib()
     assert path.is_file()
     importlib.import_module("rocm_hip._C")

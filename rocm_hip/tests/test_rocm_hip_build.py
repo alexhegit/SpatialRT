@@ -297,7 +297,7 @@ def test_process_lock_serializes_different_builds_and_same_fingerprint_reuses(tm
         from pathlib import Path
         from types import SimpleNamespace
 
-        sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})
+        sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})
         from rocm_hip import backend
 
         root = Path(sys.argv[1])

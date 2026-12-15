@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import importlib
 import json
@@ -17,6 +16,9 @@ import sysconfig
 import tempfile
 from pathlib import Path
 from typing import Any
+
+# fcntl is Unix-only; import lazily inside the build lock so merely importing
+# this module does not break Windows / non-ROCm environments.
 
 _ROOT = Path(__file__).resolve().parent
 _STAMP_NAME = ".build-fingerprint.json"
@@ -157,6 +159,7 @@ def ensure_spatialrt_hip_lib(*, build: bool = True) -> Path:
     No ROCm or torch import occurs until this function is explicitly called.
     """
     global _LOADED_FINGERPRINT
+    import fcntl
 
     root = _require_controlled_root(_ROOT)
     library = root / "_lib" / "libspatialrt_hip.so"

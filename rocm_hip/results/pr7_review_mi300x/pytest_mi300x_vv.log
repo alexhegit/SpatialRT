@@ -1,0 +1,16 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.3, pytest-9.2.0, pluggy-1.7.0 -- /mnt/models_alehe/venvs/spatialrt-rocm/bin/python
+cachedir: .pytest_cache
+rootdir: /mnt/models_alehe/Repo/SpatialRT
+configfile: pyproject.toml
+collecting ... collected 7 items
+
+rocm_hip/tests/test_rocm_hip_mi210.py::test_mi210_build_import_smoke_and_batch_matrix PASSED [ 14%]
+rocm_hip/tests/test_rocm_hip_mi210.py::test_physical_b1024_equals_four_physical_b256_exact PASSED [ 28%]
+rocm_hip/tests/test_rocm_hip_mi210.py::test_b1025_rejects_before_pointer_stream_or_dispatch PASSED [ 42%]
+rocm_hip/tests/test_rocm_hip_mi210.py::test_upstream_pose_converters_dynamic_mesh_and_two_world_camera_isolation PASSED [ 57%]
+rocm_hip/tests/test_rocm_hip_mi210.py::test_current_stream_ordering_and_recorded_lifetimes PASSED [ 71%]
+rocm_hip/tests/test_rocm_hip_mi210.py::test_independent_constant_sphere_center_ray_oracle_nonidentity_camera PASSED [ 85%]
+rocm_hip/tests/test_rocm_hip_mi210.py::test_shared_edge_two_triangle_quad_has_no_background_crack PASSED [100%]
+
+============================== 7 passed in 29.23s ==============================

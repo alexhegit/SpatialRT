@@ -8,8 +8,7 @@ import importlib
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-ROCM = ROOT / "rocm_hip"
+ROCM = Path(__file__).resolve().parents[1]
 
 
 def _text(relative: str) -> str:
@@ -116,7 +115,7 @@ def test_workspace_shapes_fail_closed_before_allocation() -> None:
 def test_readme_has_bounded_support_matrix_and_limitations() -> None:
     readme = _text("README.md")
     for required in (
-        "Mode-B", "MI210", "B1024", "B1025", "VisualDR", "ESDF", "Mode-A",
+        "Mode-B", "MI210", "MI300X", "B1024", "B1025", "VisualDR", "ESDF", "Mode-A",
         "current stream", "submitted, not completed", "CMAKE_HIP_ARCHITECTURES",
         "PYTORCH_ROCM_ARCH",
         "qualification-only",
@@ -128,6 +127,7 @@ def test_readme_has_bounded_support_matrix_and_limitations() -> None:
         "high-level Isaac",
         "dynamic tile-list",
         "scratch chunking",
+        "rocm_hip/tests/",
     ):
         assert required in readme
     assert "all AMD" not in readme

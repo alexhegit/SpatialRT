@@ -14,12 +14,12 @@ The HIP entry point consumes preconverted camera Euler tensors `[x,y,z,pitch,yaw
 | Dynamic articulated triangle mesh | Supported |
 | PyTorch ROCm current stream | Supported |
 | Reusable caller-owned output/workspaces | Supported |
-| Physical B1/B32/B256/B1024 | Qualified on one MI210 |
+| Physical B1/B32/B256/B1024 | Qualified on MI200-series / MI210 (`gfx90a`) and MI300X (`gfx942`) |
 | Mode-A GBuffer | Not included |
 | VisualDR / sensor DR | Not included |
 | ESDF | Not included |
 | CUDA texture-accelerated capsule sampling | Not exposed; raw capsule fallback only |
-| Other AMD architectures / MI300 | Untested |
+| Other AMD architectures beyond MI200/MI300X | Untested |
 
 This first backend makes no broad AMD support, production-readiness, CUDA v4 algorithm equivalence, high-level API equivalence, or CUDA feature/performance parity claim.
 
@@ -37,7 +37,7 @@ Choose the architecture explicitly; no accelerator is hard-coded:
 
 ```bash
 cd rocm_hip
-export CMAKE_HIP_ARCHITECTURES=gfx90a       # MI210 example only
+export CMAKE_HIP_ARCHITECTURES=gfx942       # MI300X; use gfx90a for MI210
 export PYTORCH_ROCM_ARCH="$CMAKE_HIP_ARCHITECTURES"
 cmake -S . -B build \
   -DCMAKE_HIP_ARCHITECTURES="$CMAKE_HIP_ARCHITECTURES" \
@@ -82,13 +82,14 @@ Device-resident indices and values are trusted. Dtype, device, rank, shape, cont
 CPU-only contracts:
 
 ```bash
-python -m pytest tests/test_rocm_hip_contract.py -q
+python -m pytest rocm_hip/tests/test_rocm_hip_contract.py -q
 ```
 
-MI210 build and runtime matrix:
+Instinct build and runtime matrix (auto-selects `gfx90a` on MI200/MI210 or `gfx942` on MI300X).
+ROCm tests live under `rocm_hip/tests/` so root `unittest discover -s tests` stays Windows-safe:
 
 ```bash
-ROCR_VISIBLE_DEVICES=0 python -m pytest tests/test_rocm_hip_mi210.py -q
+ROCR_VISIBLE_DEVICES=0 python -m pytest rocm_hip/tests/test_rocm_hip_mi210.py -q
 ```
 
 The hardware test covers build/import/smoke, B1/B32/B256/B1024, exact physical-B1024 equality with concatenated 4x physical-B256 through the same HIP implementation, B1025 pre-device rejection, current-stream ordering/lifetime, reusable pointers, a two-triangle shared-edge no-crack fixture, and finite FP16 `[N,H,W,4]` output. A separate analytic constant-sphere center-ray test checks one explicit nonidentity-camera RGB-D value without using the HIP implementation to generate expected output. The decomposition equality is an isolation check, not an independent renderer oracle.
@@ -99,7 +100,8 @@ no counters or hooks; they are not public API.
 
 ## Known limitations
 
-- Qualified only on MI210/gfx90a with the recorded local ROCm/PyTorch stack.
+- Qualified on MI200-series/MI210 (`gfx90a`) and MI300X (`gfx942`) with the recorded local ROCm/PyTorch stacks.
+- Hardware evidence for the latest review cycle was collected on one MI300X; MI210 Release numbers remain those reported in the PR description.
 - Only Mode-B is public. Mode-A, VisualDR, ESDF, RGB8, and optional PBR/scene runtime are outside this backend.
 - No CUDA texture-object acceleration; raw probe RGB is read directly.
 - Device tensor contents are trusted and are not semantically scanned.

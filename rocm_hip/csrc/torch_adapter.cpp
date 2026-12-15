@@ -18,6 +18,12 @@
 namespace {
 using torch::Tensor;
 
+// PyTorch ROCm hipify-v2 keeps DeviceGuard/Stream/Allocator symbols under
+// c10::cuda inside the c10/hip headers. Local HIP* aliases keep the call-site
+// markers stable for the fail-closed contract checks below.
+using HIPGuard = c10::cuda::CUDAGuard;
+using HIPStream = c10::cuda::CUDAStream;
+
 #if defined(SPATIALRT_QUALIFICATION_INSTRUMENTATION)
 // Qualification-only counters. Production builds contain neither this state nor
 // its increments and do not register the associated private hooks.
@@ -136,8 +142,8 @@ bool byte_ranges_overlap(const TensorByteRange& left,
     return left.begin < right.end && right.begin < left.end;
 }
 
-void record(const Tensor& t, const c10::hip::HIPStream& stream) {
-    c10::hip::HIPCachingAllocator::recordStream(t.storage().data_ptr(), stream);
+void record(const Tensor& t, const HIPStream& stream) {
+    c10::cuda::CUDACachingAllocator::recordStream(t.storage().data_ptr(), stream);
 }
 
 Tensor render_lightfield_rgbd_out_trusted(
@@ -237,11 +243,11 @@ Tensor render_lightfield_rgbd_out_trusted(
             }
         }
     }
-    const c10::hip::HIPGuard guard(device.index());
+    const HIPGuard guard(device.index());
 #if defined(SPATIALRT_QUALIFICATION_INSTRUMENTATION)
     qualification_stage_counts.guard.fetch_add(1, std::memory_order_relaxed);
 #endif
-    const auto stream = c10::hip::getCurrentHIPStream(device.index());
+    const HIPStream stream = c10::hip::getCurrentHIPStream(device.index());
 #if defined(SPATIALRT_QUALIFICATION_INSTRUMENTATION)
     qualification_stage_counts.current_stream.fetch_add(1, std::memory_order_relaxed);
 #endif

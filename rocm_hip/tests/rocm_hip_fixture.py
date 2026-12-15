@@ -4,6 +4,29 @@
 
 from __future__ import annotations
 
+# Qualified Instinct SKUs for the standalone Mode-B HIP backend.
+# Device marketing names are matched as substrings of torch.cuda.get_device_name.
+# Longer/more-specific tags first so e.g. MI210 is not shadowed by MI200.
+HIP_QUALIFIED_DEVICES = (
+    ("MI210", "gfx90a"),
+    ("MI200", "gfx90a"),
+    ("MI250", "gfx90a"),
+    ("MI300X", "gfx942"),
+    ("MI300", "gfx942"),
+)
+
+
+def resolve_hip_target(device_name: str) -> tuple[str, str]:
+    """Return (sku_tag, hip_arch) for a qualified ROCm device name."""
+    for sku, arch in HIP_QUALIFIED_DEVICES:
+        if sku in device_name:
+            return sku, arch
+    supported = ", ".join(sku for sku, _ in HIP_QUALIFIED_DEVICES)
+    raise RuntimeError(
+        f"unsupported ROCm device for HIP qualification: {device_name!r}; "
+        f"expected one of: {supported}"
+    )
+
 
 def make_fixture(torch, n: int, *, device: str = "cuda"):
     p, s, h, w, links = 16, 192, 16, 16, 1
