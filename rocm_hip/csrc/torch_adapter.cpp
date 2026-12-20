@@ -242,7 +242,7 @@ Tensor render_lightfield_rgbd_out_trusted(
     // all capacities, checked half-open ranges, alignments and mutable overlap
     // rules have passed. Read-only inputs may alias; output and four workspaces
     // are mutable and may overlap neither an input nor one another.
-    const std::array<size_t, 15> alignment = {4,4,4,4,4,4,1,4,4,4,2,
+    const std::array<size_t, 15> alignment = {4,4,4,4,4,4,1,4,4,4,4,
         alignof(SpatialRTCam), alignof(SpatialRTProjVert),4,4};
     std::array<TensorByteRange, 15> ranges{};
     for (size_t i = 0; i < validated.size(); ++i) {

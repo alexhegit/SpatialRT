@@ -1,0 +1,34 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.3, pytest-9.2.0, pluggy-1.7.0 -- /mnt/models_alehe/venvs/spatialrt-rocm/bin/python
+cachedir: .pytest_cache
+rootdir: /mnt/models_alehe/Repo/SpatialRT
+configfile: pyproject.toml
+collecting ... collected 25 items
+
+rocm_hip/tests/test_rocm_hip_contract.py::test_explicit_import_is_lazy_and_does_not_load_torch PASSED [  4%]
+rocm_hip/tests/test_rocm_hip_contract.py::test_backend_is_mode_b_only_and_pins_v4_provenance_without_parity_claim PASSED [  8%]
+rocm_hip/tests/test_rocm_hip_contract.py::test_build_is_portable_and_dependency_minimal PASSED [ 12%]
+rocm_hip/tests/test_rocm_hip_contract.py::test_torch_adapter_preserves_mi300x_hipify_v2_and_legacy_rocm_abis PASSED [ 16%]
+rocm_hip/tests/test_rocm_hip_contract.py::test_native_and_package_versions_are_consistently_v0_1_0 PASSED [ 20%]
+rocm_hip/tests/test_rocm_hip_contract.py::test_qualification_instrumentation_is_opt_in PASSED [ 24%]
+rocm_hip/tests/test_rocm_hip_contract.py::test_checked_descriptor_and_torch_adapter_are_fail_closed PASSED [ 28%]
+rocm_hip/tests/test_rocm_hip_contract.py::test_workspace_shapes_fail_closed_before_allocation PASSED [ 32%]
+rocm_hip/tests/test_rocm_hip_contract.py::test_readme_has_bounded_support_matrix_and_limitations PASSED [ 36%]
+rocm_hip/tests/test_rocm_hip_build.py::test_fingerprint_binds_sources_arch_torch_and_hip PASSED [ 40%]
+rocm_hip/tests/test_rocm_hip_build.py::test_matching_stamp_and_complete_artifacts_are_reused PASSED [ 44%]
+rocm_hip/tests/test_rocm_hip_build.py::test_fingerprint_mismatch_forces_clean_rebuild[source] PASSED [ 48%]
+rocm_hip/tests/test_rocm_hip_build.py::test_fingerprint_mismatch_forces_clean_rebuild[arch] PASSED [ 52%]
+rocm_hip/tests/test_rocm_hip_build.py::test_fingerprint_mismatch_forces_clean_rebuild[torch] PASSED [ 56%]
+rocm_hip/tests/test_rocm_hip_build.py::test_fingerprint_mismatch_forces_clean_rebuild[hip] PASSED [ 60%]
+rocm_hip/tests/test_rocm_hip_build.py::test_partial_artifact_or_stamp_is_never_reused[stamp] PASSED [ 64%]
+rocm_hip/tests/test_rocm_hip_build.py::test_partial_artifact_or_stamp_is_never_reused[library] PASSED [ 68%]
+rocm_hip/tests/test_rocm_hip_build.py::test_partial_artifact_or_stamp_is_never_reused[header] PASSED [ 72%]
+rocm_hip/tests/test_rocm_hip_build.py::test_partial_artifact_or_stamp_is_never_reused[extension] PASSED [ 76%]
+rocm_hip/tests/test_rocm_hip_build.py::test_failed_build_never_writes_valid_stamp PASSED [ 80%]
+rocm_hip/tests/test_rocm_hip_build.py::test_loaded_matching_fingerprint_reuses_complete_disk_artifacts PASSED [ 84%]
+rocm_hip/tests/test_rocm_hip_build.py::test_loaded_mismatched_fingerprint_fails_without_mutating_disk PASSED [ 88%]
+rocm_hip/tests/test_rocm_hip_build.py::test_foreign_preloaded_module_fails_closed PASSED [ 92%]
+rocm_hip/tests/test_rocm_hip_build.py::test_loaded_module_rejects_disk_artifacts_replaced_by_another_process PASSED [ 96%]
+rocm_hip/tests/test_rocm_hip_build.py::test_process_lock_serializes_different_builds_and_same_fingerprint_reuses PASSED [100%]
+
+============================== 25 passed in 0.69s ==============================

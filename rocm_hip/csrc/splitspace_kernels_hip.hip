@@ -537,8 +537,9 @@ __device__ __forceinline__ void sample_probe_rgbd_bilin_face(
     );
 }
 
-// CUDA-v4-style tracing on cached probe bases (Phases B/C + base reuse).
-// refine=true: 1×NN fixed-point before NN final (required for primary / oracle).
+// CUDA-v4-style tracing on cached probe bases:
+// 2x NN coarse steps + 3x edge-preserving bilinear steps with wave-uniform
+// convergence early exit, plus 4-tap bilinear final RGB-D.
 __device__ __forceinline__ void trace_single_probe(
     const uint8_t* __restrict__ probe_rgb,
     const float* __restrict__ probe_rad_cm,
@@ -547,40 +548,49 @@ __device__ __forceinline__ void trace_single_probe(
     float3 eye,
     float3 d,
     float t_seed,
-    bool refine,
     float3& out_rgb,
     float& out_t,
     float& out_rel_err
 ) {
     float t = fmaxf(1.5f, t_seed);
     float3 e_minus_p = f3_sub(eye, P_k);
-    if (refine) {
-        float dp_dot = f3_dot(e_minus_p, d);
+    float dp_dot = f3_dot(e_minus_p, d);
+    float r_last = t;
+    bool converged_bilin = false;
+
+    #pragma unroll
+    for (int it = 0; it < 5; ++it) {
         float3 u = make_float3(
             fmaf(d.x, t, e_minus_p.x),
             fmaf(d.y, t, e_minus_p.y),
             fmaf(d.z, t, e_minus_p.z)
         );
-        float r_s = sample_probe_depth_nn_face(probe_rad_cm, S, u);
+        float r_s = (it < 2)
+            ? sample_probe_depth_nn_face(probe_rad_cm, S, u)
+            : sample_probe_depth_bilin_face(probe_rad_cm, S, u);
+        r_last = r_s;
         float inv_u = rsqrtf(fmaxf(f3_dot(u, u), 1e-12f));
-        t = fmaxf(1.5f, fmaf(r_s * (dp_dot + t), inv_u, -dp_dot));
+        float t_next = fmaxf(1.5f, fmaf(r_s * (dp_dot + t), inv_u, -dp_dot));
+        if (it >= 2 && __all(fabsf(t_next - t) < 0.05f)) {
+            t = t_next;
+            converged_bilin = true;
+            break;
+        }
+        t = t_next;
     }
+
     float3 u_fin = make_float3(
         fmaf(d.x, t, e_minus_p.x),
         fmaf(d.y, t, e_minus_p.y),
         fmaf(d.z, t, e_minus_p.z)
     );
     float r_act = sqrtf(fmaxf(f3_dot(u_fin, u_fin), 1.0f));
-    int face; float fx, fy;
-    dir_to_cubemap_uv(u_fin, S, face, fx, fy);
-    float r_prb = sample_probe_depth_nn_face_uv(probe_rad_cm, S, face, fx, fy);
-    // NN RGB at same UV (night-5: drop 4-tap bilin final).
-    {
-        int ix = min(max(int(fx + 0.5f), 0), S - 1);
-        int iy = min(max(int(fy + 0.5f), 0), S - 1);
-        const uint8_t* p = probe_rgb + ((size_t(face) * S + iy) * S + ix) * 3;
-        const float inv255 = 1.0f / 255.0f;
-        out_rgb = make_float3(p[0] * inv255, p[1] * inv255, p[2] * inv255);
+    float r_prb;
+    if (converged_bilin) {
+        r_prb = r_last;
+        out_rgb = sample_probe_rgb_bilin_face(probe_rgb, S, u_fin);
+    } else {
+        sample_probe_rgbd_bilin_face(probe_rgb, probe_rad_cm, S, u_fin, out_rgb, r_prb);
     }
     out_rel_err = fabsf(r_act - r_prb) / fmaxf(fminf(r_act, r_prb), 40.0f);
     out_t = t;
@@ -743,18 +753,22 @@ __global__ void k_raster_lightfield_tiles(
             float best_t_ray = d_init0;
 
             for (int k = 0; k < s_kcount; ++k) {
-                // Night-5: primary-dominant early out + mild secondary/tertiary skips.
-                if (k >= 1 && s_p0_los && s_pw[0] > 0.72f && best_err < 0.012f) continue;
-                if (k == 1 && s_p0_los && s_pw[1] < 0.05f && best_err < 0.01f) continue;
-                if (k == 2 && best_err < 0.04f && s_pw[2] < 0.12f) continue;
+                // Wave-uniform LOS-verified adaptive early-exit matching CUDA v4:
+                // only skips when primary probe has direct line-of-sight AND the entire wave
+                // achieved < 0.6% depth consistency.
+                if (k == 1 && s_p0_los && s_pw[1] < 0.005f && __all(best_err < 0.006f)) {
+                    continue;
+                }
+                if (k == 2 && s_p0_los && s_pw[2] < 0.08f && __all(best_err < 0.006f)) {
+                    continue;
+                }
                 float3 prgb;
                 float pt, perr;
                 float seed_k = (k == 0) ? t_min_seed
                     : (k == 1) ? d_init1
                     : sample_probe_depth_nn_face_uv(s_prad[k], S, face_d, fx_d, fy_d);
-                // Refine only primary; secondary/tertiary use seed + NN final.
                 trace_single_probe(s_prgb[k], s_prad[k], s_ppos[k], S, eye, d, seed_k,
-                                   /*refine=*/(k == 0), prgb, pt, perr);
+                                   prgb, pt, perr);
                 float vis_w = s_pw[k] / (1.0f + 42.0f * perr * perr);
                 acc_rgb.x += vis_w * prgb.x;
                 acc_rgb.y += vis_w * prgb.y;
@@ -955,15 +969,31 @@ SPATIALRT_API int spatialrt_hip_render_lightfield_batch(
             N_cams, V, T, W, H, tiles_x, tiles_y);
     }
     // Phase D: group tiles so probe selection runs once per group.
-    // Night-3 MI300X B1024/128² + 1×NN: 4608 edged out 2560/5120 (~1.49M).
-    // Override with SPATIALRT_HIP_TARGET_BLOCKS.
-    int target_blocks = 4608;
-    {
+    // Cache optional SPATIALRT_HIP_TARGET_BLOCKS override once; otherwise derive
+    // default from cached device multiProcessorCount (15 blocks/CU -> 4560 on MI300X,
+    // 1560 on MI210) to avoid over-subscribing smaller Instinct GPUs.
+    static const int kEnvTargetBlocks = []() -> int {
         const char* env_tb = getenv("SPATIALRT_HIP_TARGET_BLOCKS");
         if (env_tb && env_tb[0]) {
             int v = atoi(env_tb);
-            if (v >= 1) target_blocks = v;
+            if (v >= 1) return v;
         }
+        return -1;
+    }();
+    int target_blocks = kEnvTargetBlocks;
+    if (target_blocks < 1) {
+        static int cached_cu[64] = {0};
+        int dev = 0;
+        int cu_count = 0;
+        if (hipGetDevice(&dev) == hipSuccess && dev >= 0 && dev < 64) {
+            cu_count = cached_cu[dev];
+            if (cu_count <= 0) {
+                if (hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess && cu_count > 0) {
+                    cached_cu[dev] = cu_count;
+                }
+            }
+        }
+        target_blocks = (cu_count > 0) ? (cu_count * 15) : 1536;
     }
     int groups_per_camera = min(num_tiles, max(1, (target_blocks + N_cams - 1) / N_cams));
     int tiles_per_group = (num_tiles + groups_per_camera - 1) / groups_per_camera;
@@ -1078,7 +1108,7 @@ SPATIALRT_API int spatialrt_hip_render_lightfield_batch_checked(
         !add_read(d->cam_deg, size_t(d->N_cams) * 6u, sizeof(float), alignof(float)) ||
         !add_mutable(d->cam_scratch, size_t(d->N_cams), sizeof(SpatialRTCam), alignof(SpatialRTCam)) ||
         !add_mutable(d->tile_counts_scratch, total_tiles, sizeof(int), alignof(int)) ||
-        !add_mutable(d->out_frames, output_bytes, 1u, alignof(__half)))
+        !add_mutable(d->out_frames, output_bytes, 1u, alignof(__half2)))
         return int(hipErrorInvalidValue);
     if (is_dynamic) {
         if (!add_read(d->v_pos, size_t(d->V) * 3u, sizeof(float), alignof(float)) ||
