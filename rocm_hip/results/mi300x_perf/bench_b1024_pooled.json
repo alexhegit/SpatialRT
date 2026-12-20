@@ -1,0 +1,24 @@
+{
+  "runs": [
+    {
+      "run": 1,
+      "median_ms": 1.1044,
+      "fps_median": 927190.6
+    },
+    {
+      "run": 2,
+      "median_ms": 1.1033,
+      "fps_median": 928112.1
+    },
+    {
+      "run": 3,
+      "median_ms": 1.1045,
+      "fps_median": 927083.6
+    }
+  ],
+  "samples": 60,
+  "pooled_median_ms": 1.104,
+  "pooled_fps": 927536.2,
+  "min_ms": 1.0908,
+  "max_ms": 1.124
+}
