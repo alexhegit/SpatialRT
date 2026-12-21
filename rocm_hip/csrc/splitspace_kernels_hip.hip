@@ -27,6 +27,7 @@
 #include <hip/hip_fp16.h>
 #include <stdint.h>
 #include <math.h>
+#include <cstdlib>
 
 __device__ __forceinline__ float3 f3_make(float x, float y, float z) {
     return make_float3(x, y, z);
@@ -299,9 +300,10 @@ struct SharedTri {
 
 // Pre-normalized edge equations anchored locally at vertex C (cx, cy) keep
 // tolerances in barycentric units and eliminate screen-origin FP32 cancellation.
-__device__ __forceinline__ SharedTri make_shared_tri(
+// Out-parameter form avoids a large return-by-value temporary (VGPR/scratch).
+__device__ __forceinline__ void make_shared_tri(
     const SpatialRTProjVert& a_in, const SpatialRTProjVert& b_in,
-    const SpatialRTProjVert& c_in, int tri_id
+    const SpatialRTProjVert& c_in, int tri_id, SharedTri& st
 ) {
     SpatialRTProjVert a = a_in, b = b_in, c = c_in;
     float area = (b.sx - a.sx) * (c.sy - a.sy) -
@@ -310,7 +312,6 @@ __device__ __forceinline__ SharedTri make_shared_tri(
         SpatialRTProjVert tmp = b; b = c; c = tmp;
         area = -area;
     }
-    SharedTri st;
     if (area > 1e-6f) {
         float inv_a = 1.0f / area;
         st.e0a = -(c.sy - b.sy) * inv_a;
@@ -335,7 +336,6 @@ __device__ __forceinline__ SharedTri make_shared_tri(
         st.mat = 0.0f;
         st.tri_id = -1;
     }
-    return st;
 }
 
 __device__ __forceinline__ float hash2d_oak(float x, float y) {
@@ -355,7 +355,9 @@ __device__ __forceinline__ float vnoise2d_oak(float x, float y) {
     return (a * (1.0f - ux) + b * ux) * (1.0f - uy) + (c * (1.0f - ux) + d * ux) * uy;
 }
 
-__device__ __forceinline__ float3 eval_natural_oak_wood_srgb(float wx_cm, float wy_cm, float shade_mul) {
+__device__ __forceinline__ float3 eval_natural_oak_wood_srgb(
+    float wx_cm, float wy_cm, float shade_mul
+) {
     float u = wx_cm + 30.0f;
     float v = wy_cm + 140.0f;
     float plank_w = 24.0f;
@@ -412,6 +414,7 @@ __device__ __forceinline__ void dir_to_cubemap_uv(float3 d, int S, int& face, fl
     fy = fminf(fmaxf(hs * (1.0f - ry) - 0.5f, 0.0f), float(S - 1) - 1e-4f);
 }
 
+// Indexed by probe id (selection / LOS). Hot path uses face-local bases below.
 __device__ __forceinline__ float sample_probe_depth_nn(
     const float* __restrict__ probes_rad_cm, int p_idx, int S, float3 dir
 ) {
@@ -423,43 +426,60 @@ __device__ __forceinline__ float sample_probe_depth_nn(
     return probes_rad_cm[idx];
 }
 
-__device__ __forceinline__ float sample_probe_depth_bilin(
-    const float* __restrict__ probes_rad_cm, int p_idx, int S, float3 dir
+// Face-local NN: probe_rad points at one probe's 6*S*S depth cube.
+__device__ __forceinline__ float sample_probe_depth_nn_face_uv(
+    const float* __restrict__ probe_rad_cm, int S, int face, float fx, float fy
+) {
+    int ix = min(max(int(fx + 0.5f), 0), S - 1);
+    int iy = min(max(int(fy + 0.5f), 0), S - 1);
+    return probe_rad_cm[(size_t(face) * S + iy) * S + ix];
+}
+
+__device__ __forceinline__ float sample_probe_depth_nn_face(
+    const float* __restrict__ probe_rad_cm, int S, float3 dir
+) {
+    int face; float fx, fy;
+    dir_to_cubemap_uv(dir, S, face, fx, fy);
+    return sample_probe_depth_nn_face_uv(probe_rad_cm, S, face, fx, fy);
+}
+
+__device__ __forceinline__ float sample_probe_depth_bilin_face(
+    const float* __restrict__ probe_rad_cm, int S, float3 dir
 ) {
     int face; float fx, fy;
     dir_to_cubemap_uv(dir, S, face, fx, fy);
     int x0 = int(fx), y0 = int(fy);
     int x1 = min(x0 + 1, S - 1), y1 = min(y0 + 1, S - 1);
     float wx = fx - float(x0), wy = fy - float(y0);
-    size_t base = (size_t(p_idx) * 6 + face) * S * S;
-    float d00 = probes_rad_cm[base + y0 * S + x0];
-    float d10 = probes_rad_cm[base + y0 * S + x1];
-    float d01 = probes_rad_cm[base + y1 * S + x0];
-    float d11 = probes_rad_cm[base + y1 * S + x1];
-    // Edge-preserving depth interpolation across occlusion discontinuities
+    size_t base = size_t(face) * S * S;
+    float d00 = probe_rad_cm[base + y0 * S + x0];
+    float d10 = probe_rad_cm[base + y0 * S + x1];
+    float d01 = probe_rad_cm[base + y1 * S + x0];
+    float d11 = probe_rad_cm[base + y1 * S + x1];
     float d_min = fminf(fminf(d00, d10), fminf(d01, d11));
     float d_max = fmaxf(fmaxf(d00, d10), fmaxf(d01, d11));
     if (d_max - d_min > 85.0f) {
         int ix = min(max(int(fx + 0.5f), 0), S - 1);
         int iy = min(max(int(fy + 0.5f), 0), S - 1);
-        return probes_rad_cm[base + iy * S + ix];
+        return probe_rad_cm[base + iy * S + ix];
     }
-    return (1.0f - wx) * (1.0f - wy) * d00 + wx * (1.0f - wy) * d10 + (1.0f - wx) * wy * d01 + wx * wy * d11;
+    return (1.0f - wx) * (1.0f - wy) * d00 + wx * (1.0f - wy) * d10
+         + (1.0f - wx) * wy * d01 + wx * wy * d11;
 }
 
-__device__ __forceinline__ float3 sample_probe_rgb_bilin(
-    const uint8_t* __restrict__ probes_rgb, int p_idx, int S, float3 dir
+__device__ __forceinline__ float3 sample_probe_rgb_bilin_face(
+    const uint8_t* __restrict__ probe_rgb, int S, float3 dir
 ) {
     int face; float fx, fy;
     dir_to_cubemap_uv(dir, S, face, fx, fy);
     int x0 = int(fx), y0 = int(fy);
     int x1 = min(x0 + 1, S - 1), y1 = min(y0 + 1, S - 1);
     float wx = fx - float(x0), wy = fy - float(y0);
-    size_t base = (size_t(p_idx) * 6 + face) * S * S;
-    const uint8_t* p00 = probes_rgb + (base + y0 * S + x0) * 3;
-    const uint8_t* p10 = probes_rgb + (base + y0 * S + x1) * 3;
-    const uint8_t* p01 = probes_rgb + (base + y1 * S + x0) * 3;
-    const uint8_t* p11 = probes_rgb + (base + y1 * S + x1) * 3;
+    size_t base = size_t(face) * S * S;
+    const uint8_t* p00 = probe_rgb + (base + y0 * S + x0) * 3;
+    const uint8_t* p10 = probe_rgb + (base + y0 * S + x1) * 3;
+    const uint8_t* p01 = probe_rgb + (base + y1 * S + x0) * 3;
+    const uint8_t* p11 = probe_rgb + (base + y1 * S + x1) * 3;
     float w00 = (1.0f - wx) * (1.0f - wy);
     float w10 = wx * (1.0f - wy);
     float w01 = (1.0f - wx) * wy;
@@ -472,10 +492,57 @@ __device__ __forceinline__ float3 sample_probe_rgb_bilin(
     );
 }
 
+// Single cubemap UV for combined RGB + depth bilinear on a face-local probe.
+__device__ __forceinline__ void sample_probe_rgbd_bilin_face(
+    const uint8_t* __restrict__ probe_rgb,
+    const float* __restrict__ probe_rad_cm,
+    int S,
+    float3 dir,
+    float3& out_rgb,
+    float& out_depth_cm
+) {
+    int face; float fx, fy;
+    dir_to_cubemap_uv(dir, S, face, fx, fy);
+    int x0 = int(fx), y0 = int(fy);
+    int x1 = min(x0 + 1, S - 1), y1 = min(y0 + 1, S - 1);
+    float wx = fx - float(x0), wy = fy - float(y0);
+    size_t base = size_t(face) * S * S;
+    float d00 = probe_rad_cm[base + y0 * S + x0];
+    float d10 = probe_rad_cm[base + y0 * S + x1];
+    float d01 = probe_rad_cm[base + y1 * S + x0];
+    float d11 = probe_rad_cm[base + y1 * S + x1];
+    float d_min = fminf(fminf(d00, d10), fminf(d01, d11));
+    float d_max = fmaxf(fmaxf(d00, d10), fmaxf(d01, d11));
+    if (d_max - d_min > 85.0f) {
+        int ix = min(max(int(fx + 0.5f), 0), S - 1);
+        int iy = min(max(int(fy + 0.5f), 0), S - 1);
+        out_depth_cm = probe_rad_cm[base + iy * S + ix];
+    } else {
+        out_depth_cm = (1.0f - wx) * (1.0f - wy) * d00 + wx * (1.0f - wy) * d10
+                     + (1.0f - wx) * wy * d01 + wx * wy * d11;
+    }
+    const uint8_t* p00 = probe_rgb + (base + y0 * S + x0) * 3;
+    const uint8_t* p10 = probe_rgb + (base + y0 * S + x1) * 3;
+    const uint8_t* p01 = probe_rgb + (base + y1 * S + x0) * 3;
+    const uint8_t* p11 = probe_rgb + (base + y1 * S + x1) * 3;
+    float w00 = (1.0f - wx) * (1.0f - wy);
+    float w10 = wx * (1.0f - wy);
+    float w01 = (1.0f - wx) * wy;
+    float w11 = wx * wy;
+    const float inv255 = 1.0f / 255.0f;
+    out_rgb = make_float3(
+        (w00 * p00[0] + w10 * p10[0] + w01 * p01[0] + w11 * p11[0]) * inv255,
+        (w00 * p00[1] + w10 * p10[1] + w01 * p01[1] + w11 * p11[1]) * inv255,
+        (w00 * p00[2] + w10 * p10[2] + w01 * p01[2] + w11 * p11[2]) * inv255
+    );
+}
+
+// CUDA-v4-style tracing on cached probe bases:
+// 2x NN coarse steps + 3x edge-preserving bilinear steps with wave-uniform
+// convergence early exit, plus 4-tap bilinear final RGB-D.
 __device__ __forceinline__ void trace_single_probe(
-    const uint8_t* __restrict__ probes_rgb,
-    const float* __restrict__ probes_rad_cm,
-    int p_idx,
+    const uint8_t* __restrict__ probe_rgb,
+    const float* __restrict__ probe_rad_cm,
     float3 P_k,
     int S,
     float3 eye,
@@ -486,23 +553,52 @@ __device__ __forceinline__ void trace_single_probe(
     float& out_rel_err
 ) {
     float t = fmaxf(1.5f, t_seed);
+    float3 e_minus_p = f3_sub(eye, P_k);
+    float dp_dot = f3_dot(e_minus_p, d);
+    float r_last = t;
+    bool converged_bilin = false;
+
     #pragma unroll
     for (int it = 0; it < 5; ++it) {
-        float3 X = f3_add(eye, f3_mul(d, t));
-        float3 u = f3_sub(X, P_k);
-        float r_s = sample_probe_depth_bilin(probes_rad_cm, p_idx, S, u);
-        float3 S_pt = f3_add(P_k, f3_mul(f3_norm(u), r_s));
-        t = fmaxf(1.5f, f3_dot(f3_sub(S_pt, eye), d));
+        float3 u = make_float3(
+            fmaf(d.x, t, e_minus_p.x),
+            fmaf(d.y, t, e_minus_p.y),
+            fmaf(d.z, t, e_minus_p.z)
+        );
+        float r_s = (it < 2)
+            ? sample_probe_depth_nn_face(probe_rad_cm, S, u)
+            : sample_probe_depth_bilin_face(probe_rad_cm, S, u);
+        r_last = r_s;
+        float inv_u = rsqrtf(fmaxf(f3_dot(u, u), 1e-12f));
+        float t_next = fmaxf(1.5f, fmaf(r_s * (dp_dot + t), inv_u, -dp_dot));
+        if (it >= 2 && __all(fabsf(t_next - t) < 0.05f)) {
+            t = t_next;
+            converged_bilin = true;
+            break;
+        }
+        t = t_next;
     }
-    float3 X_fin = f3_add(eye, f3_mul(d, t));
-    float3 u_fin = f3_sub(X_fin, P_k);
+
+    float3 u_fin = make_float3(
+        fmaf(d.x, t, e_minus_p.x),
+        fmaf(d.y, t, e_minus_p.y),
+        fmaf(d.z, t, e_minus_p.z)
+    );
     float r_act = sqrtf(fmaxf(f3_dot(u_fin, u_fin), 1.0f));
-    float r_prb = sample_probe_depth_bilin(probes_rad_cm, p_idx, S, u_fin);
+    float r_prb;
+    if (converged_bilin) {
+        r_prb = r_last;
+        out_rgb = sample_probe_rgb_bilin_face(probe_rgb, S, u_fin);
+    } else {
+        sample_probe_rgbd_bilin_face(probe_rgb, probe_rad_cm, S, u_fin, out_rgb, r_prb);
+    }
     out_rel_err = fabsf(r_act - r_prb) / fmaxf(fminf(r_act, r_prb), 40.0f);
-    out_rgb = sample_probe_rgb_bilin(probes_rgb, p_idx, S, u_fin);
     out_t = t;
 }
 
+// Night-3/4: mode==1 FP16 RGB-D only; shadow templated for DCE.
+// Night-4 rejected kernel split (dyn still VGPR=128; dual launch −6% FPS).
+template <int kShadowMode>
 __global__ void k_raster_lightfield_tiles(
     const float* __restrict__ probes_pos_cm,       // [P, 3] world cm
     const uint8_t* __restrict__ probes_rgb,        // [P, 6, S, S, 3] sRGB uint8
@@ -513,8 +609,7 @@ __global__ void k_raster_lightfield_tiles(
     const SpatialRTProjVert* __restrict__ pv_all,  // [N_cams, V]
     const int* __restrict__ tile_counts,           // [N_cams * num_tiles]
     const int* __restrict__ tile_lists,            // [N_cams * num_tiles * SPATIALRT_MAX_TILE_TRIS]
-    uint8_t* __restrict__ out_rgb_u8,              // [N_cams, H, W, 3] if mode == 0
-    __half* __restrict__ out_rgbd_f16,             // [N_cams, H, W, 4] if mode == 1
+    __half* __restrict__ out_rgbd_f16,             // [N_cams, H, W, 4]
     int P,
     int S,
     int N_cams,
@@ -524,47 +619,51 @@ __global__ void k_raster_lightfield_tiles(
     int H,
     int tiles_x,
     int tiles_y,
-    int shadow_mode,
-    int mode
+    int tiles_per_group
 ) {
     __shared__ SharedTri s_tris[32];
-    __shared__ int s_pidx[3];
     __shared__ float s_pw[3];
     __shared__ float3 s_ppos[3];
+    __shared__ const float* s_prad[3];
+    __shared__ const uint8_t* s_prgb[3];
     __shared__ int s_kcount;
+    __shared__ int s_p0_los;
+    // Compact camera broadcast (Phase A): one load + LDS, not per-lane global loads.
+    __shared__ float s_eye[3], s_fwd[3], s_right[3], s_up[3];
+    __shared__ float s_focal;
+    __shared__ float s_inv_focal;
+    __shared__ int s_world_i;
 
-    int tile_idx = blockIdx.x;
     int cam_i = blockIdx.y;
-    int tx = tile_idx % tiles_x;
-    int ty = tile_idx / tiles_x;
-
-    int px = tx * SPATIALRT_TILE_SZ + threadIdx.x;
-    int py = ty * SPATIALRT_TILE_SZ + threadIdx.y;
     int lin_tid = threadIdx.y * SPATIALRT_TILE_SZ + threadIdx.x;
-    bool valid_px = (px < W && py < H);
+    int num_tiles = tiles_x * tiles_y;
 
-    SpatialRTCam cam = cams[cam_i];
-    int world_i = cam.world_idx;
-    float3 eye = make_float3(cam.eye[0], cam.eye[1], cam.eye[2]);
-    float3 fwd = make_float3(cam.fwd[0], cam.fwd[1], cam.fwd[2]);
-    float3 right = make_float3(cam.right[0], cam.right[1], cam.right[2]);
-    float3 up = make_float3(cam.up[0], cam.up[1], cam.up[2]);
-
-    // Thread 0 selects top-3 line-of-sight visible 360-degree probes (penalizing wall-occluded probes)
+    // Thread 0: broadcast camera + select top-3 LOS probes once per tile group
+    // (Phase A scalar slots + Phase D reuse across tiles_per_group).
     if (lin_tid == 0) {
+        SpatialRTCam cam = cams[cam_i];
+        s_eye[0] = cam.eye[0]; s_eye[1] = cam.eye[1]; s_eye[2] = cam.eye[2];
+        s_fwd[0] = cam.fwd[0]; s_fwd[1] = cam.fwd[1]; s_fwd[2] = cam.fwd[2];
+        s_right[0] = cam.right[0]; s_right[1] = cam.right[1]; s_right[2] = cam.right[2];
+        s_up[0] = cam.up[0]; s_up[1] = cam.up[1]; s_up[2] = cam.up[2];
+        s_focal = cam.focal;
+        s_inv_focal = 1.0f / cam.focal;
+        s_world_i = cam.world_idx;
+
+        float3 eye0 = make_float3(cam.eye[0], cam.eye[1], cam.eye[2]);
         int k_use = min(P, 3);
         s_kcount = k_use;
-        float best_score[3] = {1e30f, 1e30f, 1e30f};
-        float best_d2[3] = {1e30f, 1e30f, 1e30f};
-        int best_i[3] = {0, 0, 0};
+        float bs0 = 1e30f, bs1 = 1e30f, bs2 = 1e30f;
+        float bd0 = 1e30f, bd1 = 1e30f, bd2 = 1e30f;
+        int bi0 = 0, bi1 = 0, bi2 = 0;
         for (int pi = 0; pi < P; ++pi) {
-            float dx = eye.x - probes_pos_cm[pi * 3 + 0];
+            float dx = eye0.x - probes_pos_cm[pi * 3 + 0];
             if (fabsf(dx) > 4500.0f) continue;
-            float dy = eye.y - probes_pos_cm[pi * 3 + 1];
+            float dy = eye0.y - probes_pos_cm[pi * 3 + 1];
             if (fabsf(dy) > 4500.0f) continue;
-            float dz = eye.z - probes_pos_cm[pi * 3 + 2];
+            float dz = eye0.z - probes_pos_cm[pi * 3 + 2];
             float d2 = dx * dx + dy * dy + dz * dz;
-            if (d2 >= best_score[2]) continue;
+            if (d2 >= bs2) continue;
             float dist_cm = sqrtf(d2);
             float score = d2;
             if (dist_cm > 8.0f) {
@@ -573,25 +672,29 @@ __global__ void k_raster_lightfield_tiles(
                     score = d2 + 1.0e9f;
                 }
             }
-            if (score < best_score[0]) {
-                best_score[2] = best_score[1]; best_d2[2] = best_d2[1]; best_i[2] = best_i[1];
-                best_score[1] = best_score[0]; best_d2[1] = best_d2[0]; best_i[1] = best_i[0];
-                best_score[0] = score;         best_d2[0] = d2;         best_i[0] = pi;
-            } else if (score < best_score[1]) {
-                best_score[2] = best_score[1]; best_d2[2] = best_d2[1]; best_i[2] = best_i[1];
-                best_score[1] = score;         best_d2[1] = d2;         best_i[1] = pi;
-            } else if (score < best_score[2]) {
-                best_score[2] = score;         best_d2[2] = d2;         best_i[2] = pi;
+            if (score < bs0) {
+                bs2 = bs1; bd2 = bd1; bi2 = bi1;
+                bs1 = bs0; bd1 = bd0; bi1 = bi0;
+                bs0 = score; bd0 = d2; bi0 = pi;
+            } else if (score < bs1) {
+                bs2 = bs1; bd2 = bd1; bi2 = bi1;
+                bs1 = score; bd1 = d2; bi1 = pi;
+            } else if (score < bs2) {
+                bs2 = score; bd2 = d2; bi2 = pi;
             }
         }
+        s_p0_los = (bs0 < 1.0e9f) ? 1 : 0;
         float wsum = 0.0f;
         for (int k = 0; k < k_use; ++k) {
-            int pid = best_i[k];
-            s_pidx[k] = pid;
+            int pid = (k == 0) ? bi0 : (k == 1) ? bi1 : bi2;
+            float d2k = (k == 0) ? bd0 : (k == 1) ? bd1 : bd2;
+            float scorek = (k == 0) ? bs0 : (k == 1) ? bs1 : bs2;
             s_ppos[k] = make_float3(probes_pos_cm[pid * 3 + 0], probes_pos_cm[pid * 3 + 1], probes_pos_cm[pid * 3 + 2]);
-            float dist_cm = sqrtf(best_d2[k]);
+            s_prad[k] = probes_rad_cm + size_t(pid) * 6 * S * S;
+            s_prgb[k] = probes_rgb + size_t(pid) * 6 * S * S * 3;
+            float dist_cm = sqrtf(d2k);
             float wk = 1.0f / (6.0f + dist_cm * 0.035f * dist_cm);
-            if (best_score[k] >= 1.0e9f && k > 0) wk *= 1e-4f;
+            if (scorek >= 1.0e9f && k > 0) wk *= 1e-4f;
             if (k == 2) wk *= 0.25f;
             s_pw[k] = wk;
             wsum += wk;
@@ -601,173 +704,199 @@ __global__ void k_raster_lightfield_tiles(
     }
     __syncthreads();
 
-    float best_r = 0.0f, best_g = 0.0f, best_b = 0.0f;
-    float best_z = 1e9f;
-    float best_mat = 0.0f;
-    int best_tri_id = 0x7fffffff;
-
-    if (valid_px) {
-        float rx = (float(px) + 0.5f - 0.5f * float(W)) / cam.focal;
-        float ry = (0.5f * float(H) - (float(py) + 0.5f)) / cam.focal;
-        float3 raw_ray = make_float3(
-            fwd.x + rx * right.x + ry * up.x,
-            fwd.y + rx * right.y + ry * up.y,
-            fwd.z + rx * right.z + ry * up.z
-        );
-        float inv_rlen = rsqrtf(fmaxf(f3_dot(raw_ray, raw_ray), 1e-12f));
-        float3 d = f3_mul(raw_ray, inv_rlen);
-        float cos_fwd = f3_dot(d, fwd);
-
-        float d_init0 = sample_probe_depth_nn(probes_rad_cm, s_pidx[0], S, d);
-        float d_init1 = (s_kcount > 1) ? sample_probe_depth_nn(probes_rad_cm, s_pidx[1], S, d) : d_init0;
-        float t_min_seed = fminf(d_init0, d_init1);
-
-        float acc_w = 0.0f;
-        float3 acc_rgb = make_float3(0.0f, 0.0f, 0.0f);
-        float best_err = 1e9f;
-        float best_t_ray = d_init0;
-
-        for (int k = 0; k < s_kcount; ++k) {
-            float3 prgb;
-            float pt, perr;
-            float seed_k = (k == 0) ? t_min_seed : sample_probe_depth_nn(probes_rad_cm, s_pidx[k], S, d);
-            trace_single_probe(probes_rgb, probes_rad_cm, s_pidx[k], s_ppos[k], S, eye, d, seed_k, prgb, pt, perr);
-            float vis_w = s_pw[k] / (1.0f + 42.0f * perr * perr);
-            acc_rgb.x += vis_w * prgb.x;
-            acc_rgb.y += vis_w * prgb.y;
-            acc_rgb.z += vis_w * prgb.z;
-            acc_w += vis_w;
-            if (perr < best_err) {
-                best_err = perr;
-                best_t_ray = pt;
-            }
-        }
-        float inv_aw = 1.0f / fmaxf(acc_w, 1e-8f);
-        best_r = acc_rgb.x * inv_aw;
-        best_g = acc_rgb.y * inv_aw;
-        best_b = acc_rgb.z * inv_aw;
-        best_z = best_t_ray * cos_fwd;
-
-        if (shadow_mode == 1 && best_z < 2200.0f && L >= 2) {
-            float3 w_pt = f3_add(eye, f3_mul(d, best_t_ray));
-            const float* env_tf = poses + size_t(world_i) * L * 7;
-            float sh_atten = 1.0f;
-            for (int lid = 1; lid < L; ++lid) {
-                const float* ctf = env_tf + lid * 7;
-                float dz_g = w_pt.z - ctf[2];
-                if (dz_g > -18.0f && dz_g < 18.0f) {
-                    float3 rel_b = make_float3(w_pt.x - ctf[0], w_pt.y - ctf[1], 0.0f);
-                    float4 q_inv = make_float4(-ctf[3], -ctf[4], -ctf[5], ctf[6]);
-                    float3 loc_b = spatialrt_quat_rotate(q_inv, rel_b);
-                    float dx_b = fmaxf(fabsf(loc_b.x - 6.0f) - 19.0f, 0.0f) * (1.0f / 20.0f);
-                    float dy_b = fmaxf(fabsf(loc_b.y - 5.0f) - 91.0f, 0.0f) * (1.0f / 20.0f);
-                    float d2 = dx_b * dx_b + dy_b * dy_b;
-                    if (d2 < 2.2f) {
-                        sh_atten *= (1.0f - 0.36f * expf(-1.7f * d2));
-                    }
-                }
-            }
-            best_r *= sh_atten;
-            best_g *= sh_atten;
-            best_b *= (sh_atten * 0.97f + 0.03f);
-        }
-    }
-
-    int num_tiles = tiles_x * tiles_y;
-    size_t flat_tile = size_t(cam_i) * num_tiles + tile_idx;
-    int count = min(tile_counts[flat_tile], SPATIALRT_MAX_TILE_TRIS);
+    int world_i = s_world_i;
+    float3 eye = make_float3(s_eye[0], s_eye[1], s_eye[2]);
+    float3 fwd = make_float3(s_fwd[0], s_fwd[1], s_fwd[2]);
+    float3 right = make_float3(s_right[0], s_right[1], s_right[2]);
+    float3 up = make_float3(s_up[0], s_up[1], s_up[2]);
+    float focal = s_focal;
+    float inv_focal = s_inv_focal;
     const SpatialRTProjVert* pv = pv_all ? pv_all + size_t(cam_i) * V : nullptr;
 
-    float sample_x = float(px) + 0.5f;
-    float sample_y = float(py) + 0.5f;
+    int group_end = min((int(blockIdx.x) + 1) * tiles_per_group, num_tiles);
+    for (int tile_idx = int(blockIdx.x) * tiles_per_group; tile_idx < group_end; ++tile_idx) {
+        int tx = tile_idx % tiles_x;
+        int ty = tile_idx / tiles_x;
+        int px = tx * SPATIALRT_TILE_SZ + threadIdx.x;
+        int py = ty * SPATIALRT_TILE_SZ + threadIdx.y;
+        bool valid_px = (px < W && py < H);
 
-    for (int base = 0; base < count; base += 32) {
-        int chunk = min(32, count - base);
-        if (lin_tid < chunk) {
-            int tri_id = tile_lists[flat_tile * SPATIALRT_MAX_TILE_TRIS + base + lin_tid];
-            SpatialRTProjVert a = pv[tris[tri_id * 3 + 0]];
-            SpatialRTProjVert b = pv[tris[tri_id * 3 + 1]];
-            SpatialRTProjVert c = pv[tris[tri_id * 3 + 2]];
-            s_tris[lin_tid] = make_shared_tri(a, b, c, tri_id);
-        }
-        __syncthreads();
+        float best_r = 0.0f, best_g = 0.0f, best_b = 0.0f;
+        float best_z = 1e9f;
+        float best_mat = 0.0f;
+        int best_tri_id = 0x7fffffff;
 
         if (valid_px) {
-            #pragma unroll 4
-            for (int k = 0; k < chunk; ++k) {
-                const SharedTri& t = s_tris[k];
-                if (t.tri_id < 0) continue;
-                float dx = sample_x - t.cx;
-                float dy = sample_y - t.cy;
-                float w0 = t.e0a * dx + t.e0b * dy;
-                if (w0 >= -2e-6f) {
-                    float w1 = t.e1a * dx + t.e1b * dy;
-                    if (w1 < -2e-6f || (w0 + w1) > 1.000002f) continue;
-                    float iz = fmaf(w0, t.dz0, fmaf(w1, t.dz1, t.z2));
-                    if (iz > 1e-6f) {
-                        float z_cm = 1.0f / iz;
-                        // HIP deterministic tie semantic: bitwise-equal depth only; CUDA parity is not claimed.
-                        if (z_cm < best_z || (best_tri_id != 0x7fffffff && z_cm == best_z && t.tri_id < best_tri_id)) {
-                            best_z = z_cm;
-                            best_tri_id = t.tri_id;
-                            best_r = fmaf(w0, t.dr0, fmaf(w1, t.dr1, t.r2));
-                            best_g = fmaf(w0, t.dg0, fmaf(w1, t.dg1, t.g2));
-                            best_b = fmaf(w0, t.db0, fmaf(w1, t.db1, t.b2));
-                            best_mat = t.mat;
+            float rx = (float(px) + 0.5f - 0.5f * float(W)) * inv_focal;
+            float ry = (0.5f * float(H) - (float(py) + 0.5f)) * inv_focal;
+            float3 raw_ray = make_float3(
+                fwd.x + rx * right.x + ry * up.x,
+                fwd.y + rx * right.y + ry * up.y,
+                fwd.z + rx * right.z + ry * up.z
+            );
+            float inv_rlen = rsqrtf(fmaxf(f3_dot(raw_ray, raw_ray), 1e-12f));
+            float3 d = f3_mul(raw_ray, inv_rlen);
+            float cos_fwd = f3_dot(d, fwd);
+
+            // One cubemap map for camera-ray seeds shared across top probes.
+            int face_d; float fx_d, fy_d;
+            dir_to_cubemap_uv(d, S, face_d, fx_d, fy_d);
+            float d_init0 = sample_probe_depth_nn_face_uv(s_prad[0], S, face_d, fx_d, fy_d);
+            float d_init1 = (s_kcount > 1)
+                ? sample_probe_depth_nn_face_uv(s_prad[1], S, face_d, fx_d, fy_d)
+                : d_init0;
+            float t_min_seed = fminf(d_init0, d_init1);
+
+            float acc_w = 0.0f;
+            float3 acc_rgb = make_float3(0.0f, 0.0f, 0.0f);
+            float best_err = 1e9f;
+            float best_t_ray = d_init0;
+
+            for (int k = 0; k < s_kcount; ++k) {
+                // Wave-uniform LOS-verified adaptive early-exit matching CUDA v4:
+                // only skips when primary probe has direct line-of-sight AND the entire wave
+                // achieved < 0.6% depth consistency.
+                if (k == 1 && s_p0_los && s_pw[1] < 0.005f && __all(best_err < 0.006f)) {
+                    continue;
+                }
+                if (k == 2 && s_p0_los && s_pw[2] < 0.08f && __all(best_err < 0.006f)) {
+                    continue;
+                }
+                float3 prgb;
+                float pt, perr;
+                float seed_k = (k == 0) ? t_min_seed
+                    : (k == 1) ? d_init1
+                    : sample_probe_depth_nn_face_uv(s_prad[k], S, face_d, fx_d, fy_d);
+                trace_single_probe(s_prgb[k], s_prad[k], s_ppos[k], S, eye, d, seed_k,
+                                   prgb, pt, perr);
+                float vis_w = s_pw[k] / (1.0f + 42.0f * perr * perr);
+                acc_rgb.x += vis_w * prgb.x;
+                acc_rgb.y += vis_w * prgb.y;
+                acc_rgb.z += vis_w * prgb.z;
+                acc_w += vis_w;
+                if (perr < best_err) {
+                    best_err = perr;
+                    best_t_ray = pt;
+                }
+            }
+            float inv_aw = 1.0f / fmaxf(acc_w, 1e-8f);
+            best_r = acc_rgb.x * inv_aw;
+            best_g = acc_rgb.y * inv_aw;
+            best_b = acc_rgb.z * inv_aw;
+            best_z = best_t_ray * cos_fwd;
+
+            if (kShadowMode && best_z < 2200.0f && L >= 2) {
+                float3 w_pt = f3_add(eye, f3_mul(d, best_t_ray));
+                const float* env_tf = poses + size_t(world_i) * L * 7;
+                float sh_atten = 1.0f;
+                for (int lid = 1; lid < L; ++lid) {
+                    const float* ctf = env_tf + lid * 7;
+                    float dz_g = w_pt.z - ctf[2];
+                    if (dz_g > -18.0f && dz_g < 18.0f) {
+                        float3 rel_b = make_float3(w_pt.x - ctf[0], w_pt.y - ctf[1], 0.0f);
+                        float4 q_inv = make_float4(-ctf[3], -ctf[4], -ctf[5], ctf[6]);
+                        float3 loc_b = spatialrt_quat_rotate(q_inv, rel_b);
+                        float dx_b = fmaxf(fabsf(loc_b.x - 6.0f) - 19.0f, 0.0f) * (1.0f / 20.0f);
+                        float dy_b = fmaxf(fabsf(loc_b.y - 5.0f) - 91.0f, 0.0f) * (1.0f / 20.0f);
+                        float d2 = dx_b * dx_b + dy_b * dy_b;
+                        if (d2 < 2.2f) {
+                            sh_atten *= (1.0f - 0.36f * expf(-1.7f * d2));
+                        }
+                    }
+                }
+                best_r *= sh_atten;
+                best_g *= sh_atten;
+                best_b *= (sh_atten * 0.97f + 0.03f);
+            }
+        }
+
+        size_t flat_tile = size_t(cam_i) * num_tiles + tile_idx;
+        int count = min(tile_counts[flat_tile], SPATIALRT_MAX_TILE_TRIS);
+        float sample_x = float(px) + 0.5f;
+        float sample_y = float(py) + 0.5f;
+
+        for (int base = 0; base < count; base += 32) {
+            int chunk = min(32, count - base);
+            if (lin_tid < chunk) {
+                int tri_id = tile_lists[flat_tile * SPATIALRT_MAX_TILE_TRIS + base + lin_tid];
+                SpatialRTProjVert a = pv[tris[tri_id * 3 + 0]];
+                SpatialRTProjVert b = pv[tris[tri_id * 3 + 1]];
+                SpatialRTProjVert c = pv[tris[tri_id * 3 + 2]];
+                make_shared_tri(a, b, c, tri_id, s_tris[lin_tid]);
+            }
+            __syncthreads();
+
+            if (valid_px) {
+                #pragma unroll 1
+                for (int k = 0; k < chunk; ++k) {
+                    const SharedTri& t = s_tris[k];
+                    if (t.tri_id < 0) continue;
+                    float dx = sample_x - t.cx;
+                    float dy = sample_y - t.cy;
+                    float w0 = t.e0a * dx + t.e0b * dy;
+                    if (w0 >= -2e-6f) {
+                        float w1 = t.e1a * dx + t.e1b * dy;
+                        if (w1 < -2e-6f || (w0 + w1) > 1.000002f) continue;
+                        float iz = fmaf(w0, t.dz0, fmaf(w1, t.dz1, t.z2));
+                        if (iz > 1e-6f) {
+                            float z_cm = 1.0f / iz;
+                            if (z_cm < best_z || (best_tri_id != 0x7fffffff && z_cm == best_z && t.tri_id < best_tri_id)) {
+                                best_z = z_cm;
+                                best_tri_id = t.tri_id;
+                                best_r = fmaf(w0, t.dr0, fmaf(w1, t.dr1, t.r2));
+                                best_g = fmaf(w0, t.dg0, fmaf(w1, t.dg1, t.g2));
+                                best_b = fmaf(w0, t.db0, fmaf(w1, t.db1, t.b2));
+                                best_mat = t.mat;
+                            }
                         }
                     }
                 }
             }
+            __syncthreads();
         }
-        __syncthreads();
-    }
 
-    if (!valid_px) return;
-    if (best_mat < -1.5f && best_z < 1e7f) {
-        float rx_o = (float(px) + 0.5f - 0.5f * float(W)) / cam.focal;
-        float ry_o = (0.5f * float(H) - (float(py) + 0.5f)) / cam.focal;
-        float3 hit_w = make_float3(
-            cam.eye[0] + best_z * (cam.fwd[0] + rx_o * cam.right[0] + ry_o * cam.up[0]),
-            cam.eye[1] + best_z * (cam.fwd[1] + rx_o * cam.right[1] + ry_o * cam.up[1]),
-            cam.eye[2] + best_z * (cam.fwd[2] + rx_o * cam.right[2] + ry_o * cam.up[2])
-        );
-        float ao = 1.0f;
-        if (L >= 2) {
-            const float* env_tf = poses + size_t(world_i) * L * 7;
-            int l_max = (L > 2) ? (L - 1) : L;
-            for (int lid = 1; lid < l_max; ++lid) {
-                const float* ctf = env_tf + lid * 7;
-                float dz_above = ctf[2] - hit_w.z;
-                if (dz_above > 0.35f && dz_above < 16.0f) {
-                    float dx_o = hit_w.x - (ctf[0] + 0.18f * dz_above);
-                    float dy_o = hit_w.y - (ctf[1] + 0.12f * dz_above);
-                    float d2_o = (dx_o * dx_o + dy_o * dy_o) * (1.0f / 30.0f);
-                    if (d2_o < 3.0f) {
-                        float h_w = expf(-dz_above * 0.13f);
-                        ao *= (1.0f - 0.17f * h_w * expf(-d2_o));
+        if (valid_px) {
+            if (best_mat < -1.5f && best_z < 1e7f) {
+                float rx_o = (float(px) + 0.5f - 0.5f * float(W)) * inv_focal;
+                float ry_o = (0.5f * float(H) - (float(py) + 0.5f)) * inv_focal;
+                float3 hit_w = make_float3(
+                    eye.x + best_z * (fwd.x + rx_o * right.x + ry_o * up.x),
+                    eye.y + best_z * (fwd.y + rx_o * right.y + ry_o * up.y),
+                    eye.z + best_z * (fwd.z + rx_o * right.z + ry_o * up.z)
+                );
+                float ao = 1.0f;
+                if (L >= 2) {
+                    const float* env_tf = poses + size_t(world_i) * L * 7;
+                    int l_max = (L > 2) ? (L - 1) : L;
+                    for (int lid = 1; lid < l_max; ++lid) {
+                        const float* ctf = env_tf + lid * 7;
+                        float dz_above = ctf[2] - hit_w.z;
+                        if (dz_above > 0.35f && dz_above < 16.0f) {
+                            float dx_o = hit_w.x - (ctf[0] + 0.18f * dz_above);
+                            float dy_o = hit_w.y - (ctf[1] + 0.12f * dz_above);
+                            float d2_o = (dx_o * dx_o + dy_o * dy_o) * (1.0f / 30.0f);
+                            if (d2_o < 3.0f) {
+                                float h_w = expf(-dz_above * 0.13f);
+                                ao *= (1.0f - 0.17f * h_w * expf(-d2_o));
+                            }
+                        }
                     }
+                    ao = fmaxf(ao, 0.68f);
                 }
+                float vign = 1.03f - 0.0005f * sqrtf((hit_w.x - 50.0f) * (hit_w.x - 50.0f) + hit_w.y * hit_w.y);
+                vign = fminf(fmaxf(vign, 0.88f), 1.04f);
+                float3 oak_c = eval_natural_oak_wood_srgb(hit_w.x, hit_w.y, ao * vign);
+                best_r = oak_c.x;
+                best_g = oak_c.y;
+                best_b = oak_c.z;
             }
-            ao = fmaxf(ao, 0.68f);
+            size_t out_px = (size_t(cam_i) * H + py) * W + px;
+            float d_m = (best_z < 1e8f) ? (best_z * 0.01f) : 0.0f;
+            reinterpret_cast<__half2*>(out_rgbd_f16 + out_px * 4)[0] =
+                __floats2half2_rn(best_r, best_g);
+            reinterpret_cast<__half2*>(out_rgbd_f16 + out_px * 4)[1] =
+                __floats2half2_rn(best_b, d_m);
         }
-        float vign = 1.03f - 0.0005f * sqrtf((hit_w.x - 50.0f) * (hit_w.x - 50.0f) + hit_w.y * hit_w.y);
-        vign = fminf(fmaxf(vign, 0.88f), 1.04f);
-        float3 oak_c = eval_natural_oak_wood_srgb(hit_w.x, hit_w.y, ao * vign);
-        best_r = oak_c.x;
-        best_g = oak_c.y;
-        best_b = oak_c.z;
-    }
-    size_t out_px = (size_t(cam_i) * H + py) * W + px;
-    if (mode == 0) {
-        out_rgb_u8[out_px * 3 + 0] = uint8_t(fminf(fmaxf(best_r * 255.0f + 0.5f, 0.0f), 255.0f));
-        out_rgb_u8[out_px * 3 + 1] = uint8_t(fminf(fmaxf(best_g * 255.0f + 0.5f, 0.0f), 255.0f));
-        out_rgb_u8[out_px * 3 + 2] = uint8_t(fminf(fmaxf(best_b * 255.0f + 0.5f, 0.0f), 255.0f));
-    } else {
-        out_rgbd_f16[out_px * 4 + 0] = __float2half(best_r);
-        out_rgbd_f16[out_px * 4 + 1] = __float2half(best_g);
-        out_rgbd_f16[out_px * 4 + 2] = __float2half(best_b);
-        float d_m = (best_z < 1e8f) ? (best_z * 0.01f) : 0.0f;
-        out_rgbd_f16[out_px * 4 + 3] = __float2half(d_m);
     }
 }
 
@@ -839,14 +968,50 @@ SPATIALRT_API int spatialrt_hip_render_lightfield_batch(
             tris, pv_scratch, tile_counts_scratch, tile_lists_scratch,
             N_cams, V, T, W, H, tiles_x, tiles_y);
     }
+    // Phase D: group tiles so probe selection runs once per group.
+    // Cache optional SPATIALRT_HIP_TARGET_BLOCKS override once; otherwise derive
+    // default from cached device multiProcessorCount (15 blocks/CU -> 4560 on MI300X,
+    // 1560 on MI210) to avoid over-subscribing smaller Instinct GPUs.
+    static const int kEnvTargetBlocks = []() -> int {
+        const char* env_tb = getenv("SPATIALRT_HIP_TARGET_BLOCKS");
+        if (env_tb && env_tb[0]) {
+            int v = atoi(env_tb);
+            if (v >= 1) return v;
+        }
+        return -1;
+    }();
+    int target_blocks = kEnvTargetBlocks;
+    if (target_blocks < 1) {
+        static int cached_cu[64] = {0};
+        int dev = 0;
+        int cu_count = 0;
+        if (hipGetDevice(&dev) == hipSuccess && dev >= 0 && dev < 64) {
+            cu_count = cached_cu[dev];
+            if (cu_count <= 0) {
+                if (hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess && cu_count > 0) {
+                    cached_cu[dev] = cu_count;
+                }
+            }
+        }
+        target_blocks = (cu_count > 0) ? (cu_count * 15) : 1536;
+    }
+    int groups_per_camera = min(num_tiles, max(1, (target_blocks + N_cams - 1) / N_cams));
+    int tiles_per_group = (num_tiles + groups_per_camera - 1) / groups_per_camera;
+    int num_groups = (num_tiles + tiles_per_group - 1) / tiles_per_group;
     dim3 blk_r(SPATIALRT_TILE_SZ, SPATIALRT_TILE_SZ, 1);
-    dim3 grd_r(num_tiles, N_cams, 1);
-    k_raster_lightfield_tiles<<<grd_r, blk_r, 0, stream>>>(
-        probes_pos_cm, probes_rgb, probes_rad_cm, cam_scratch, poses, tris,
-        pv_scratch, tile_counts_scratch, tile_lists_scratch,
-        mode == 0 ? reinterpret_cast<uint8_t*>(out_frames) : nullptr,
-        mode == 1 ? reinterpret_cast<__half*>(out_frames) : nullptr,
-        P, S, N_cams, V, L, W, H, tiles_x, tiles_y, shadow_mode, mode);
+    dim3 grd_r(num_groups, N_cams, 1);
+    __half* out_rgbd = reinterpret_cast<__half*>(out_frames);
+    if (shadow_mode == 1) {
+        k_raster_lightfield_tiles<1><<<grd_r, blk_r, 0, stream>>>(
+            probes_pos_cm, probes_rgb, probes_rad_cm, cam_scratch, poses, tris,
+            pv_scratch, tile_counts_scratch, tile_lists_scratch, out_rgbd,
+            P, S, N_cams, V, L, W, H, tiles_x, tiles_y, tiles_per_group);
+    } else {
+        k_raster_lightfield_tiles<0><<<grd_r, blk_r, 0, stream>>>(
+            probes_pos_cm, probes_rgb, probes_rad_cm, cam_scratch, poses, tris,
+            pv_scratch, tile_counts_scratch, tile_lists_scratch, out_rgbd,
+            P, S, N_cams, V, L, W, H, tiles_x, tiles_y, tiles_per_group);
+    }
     return int(hipGetLastError());
 }
 
@@ -943,7 +1108,7 @@ SPATIALRT_API int spatialrt_hip_render_lightfield_batch_checked(
         !add_read(d->cam_deg, size_t(d->N_cams) * 6u, sizeof(float), alignof(float)) ||
         !add_mutable(d->cam_scratch, size_t(d->N_cams), sizeof(SpatialRTCam), alignof(SpatialRTCam)) ||
         !add_mutable(d->tile_counts_scratch, total_tiles, sizeof(int), alignof(int)) ||
-        !add_mutable(d->out_frames, output_bytes, 1u, alignof(__half)))
+        !add_mutable(d->out_frames, output_bytes, 1u, alignof(__half2)))
         return int(hipErrorInvalidValue);
     if (is_dynamic) {
         if (!add_read(d->v_pos, size_t(d->V) * 3u, sizeof(float), alignof(float)) ||

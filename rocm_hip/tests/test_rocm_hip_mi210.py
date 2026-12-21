@@ -314,3 +314,23 @@ def test_shared_edge_two_triangle_quad_has_no_background_crack():
 
     shared_edge_depth = out[0, 3:14, 3:14, 3].diagonal().float()
     assert torch.all(shared_edge_depth == torch.tensor(1.0, device="cuda"))
+
+
+def test_odd_offset_fp16_output_rejected_before_device_work():
+    ext = qualification_extension()
+    args, (h, w) = _constant_sphere_fixture(camera=[0, 0, 0, 0, 0, 0])
+    _, cam_s, pv_s, tile_c, tile_l = make_workspaces(torch, args, h, w)
+    # Odd-offset contiguous FP16 slice: 2-byte aligned, NOT 4-byte (__half2) aligned.
+    raw = torch.empty((1 * h * w * 4 + 1,), dtype=torch.float16, device="cuda")
+    misaligned_out = raw[1:].view(1, h, w, 4)
+    assert misaligned_out.is_contiguous()
+    assert misaligned_out.data_ptr() % 4 == 2
+
+    before = ext._qualification_stage_counts()
+    with pytest.raises(RuntimeError, match="storage misalignment"):
+        torch.ops.spatialrt_hip.render_lightfield_rgbd_out_trusted(
+            *args, misaligned_out, cam_s, pv_s, tile_c, tile_l, 1, 78.0, 0.98, 0
+        )
+    after = ext._qualification_stage_counts()
+    assert after == before
+

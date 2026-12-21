@@ -1,0 +1,50 @@
+{
+  "device": "AMD Instinct MI300X VF",
+  "cases": [
+    {
+      "N": 256,
+      "H": 128,
+      "W": 128,
+      "iters": 100,
+      "median_ms": 0.5309,
+      "p5_ms": 0.5259,
+      "p95_ms": 0.5473,
+      "min_ms": 0.5251,
+      "max_ms": 0.5606,
+      "fps_median": 482225.0,
+      "mem_flat": true,
+      "mem_bytes": 327734784,
+      "out_finite": true
+    },
+    {
+      "N": 1024,
+      "H": 128,
+      "W": 128,
+      "iters": 100,
+      "median_ms": 1.1011,
+      "p5_ms": 1.0903,
+      "p95_ms": 1.1124,
+      "min_ms": 1.0842,
+      "max_ms": 1.1195,
+      "fps_median": 929938.6,
+      "mem_flat": true,
+      "mem_bytes": 1236598272,
+      "out_finite": true
+    },
+    {
+      "N": 1024,
+      "H": 120,
+      "W": 160,
+      "iters": 100,
+      "median_ms": 1.3768,
+      "p5_ms": 1.3628,
+      "p95_ms": 1.393,
+      "min_ms": 1.3536,
+      "max_ms": 1.4068,
+      "fps_median": 743767.2,
+      "mem_flat": true,
+      "mem_bytes": 1528167936,
+      "out_finite": true
+    }
+  ]
+}
