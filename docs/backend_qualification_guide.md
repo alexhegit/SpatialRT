@@ -90,7 +90,7 @@ All throughput runs must use a **Release uninstrumented build**, **single-stream
 | Reference Hardware (Mode-B `128×128` + `12`-Link FP16 RGB-D) | Hardware TMUs | Measured Single-Card Throughput | Positioning Anchor |
 | :--- | :---: | :---: | :--- |
 | NVIDIA RTX 4090 (CUDA v4, real 6-DoF scene, `N=1,024 / 8,192`) | 512 | `850K – 930K FPS` | Consumer flagship ceiling |
-| AMD Instinct MI300X (`gfx942`, `B=1,024` standard proxy, `pooled_60`) | Yes | `464,610 FPS` (`2.204 ms`) | High-end datacenter GPU anchor |
+| AMD Instinct MI300X (`gfx942`, `B=1,024` standard proxy, `pooled_60`) | Yes | `927,536 FPS` (`1.104 ms`, PR #11) | High-end datacenter GPU anchor |
 | AMD Instinct MI210 (`gfx90a`, `B=1,024` standard proxy, `pooled_60`) | Yes | `101,006 FPS` (`10.138 ms`) | Mid-tier datacenter GPU anchor |
 | Huawei Ascend 910B2 (48 AIV software TMU, real UE5 `N=32,768` / `80² @ 65K`) | **0** | `10.7K – 21.5K FPS` | TMU-free vector NPU anchor |
 

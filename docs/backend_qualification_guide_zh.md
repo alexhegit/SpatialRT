@@ -90,7 +90,7 @@ cat openflyv2_bigcity_63corridors_v2.tar.part_* | tar -xf -
 | 参考硬件架构（同为 Mode-B `128×128` + `12` 连杆 FP16 RGB-D） | 硬件纹理单元 (TMU) | 实测单卡参考吞吐 | 达标定位参考 |
 | :--- | :---: | :---: | :--- |
 | NVIDIA RTX 4090 (CUDA v4, 6-DoF 真实场景, `N=1,024 / 8,192`) | 512 | `850K – 930K FPS` | 消费旗舰参考上限 |
-| AMD Instinct MI300X (`gfx942`, `B=1,024` 标准代理, `pooled_60`) | 有 | `464,610 FPS` (`2.204 ms`) | 数据中心高端 GPU 参考线 |
+| AMD Instinct MI300X (`gfx942`, `B=1,024` 标准代理, `pooled_60`) | 有 | `927,536 FPS` (`1.104 ms`, PR #11) | 数据中心高端 GPU 参考线 |
 | AMD Instinct MI210 (`gfx90a`, `B=1,024` 标准代理, `pooled_60`) | 有 | `101,006 FPS` (`10.138 ms`) | 数据中心中端 GPU 参考线 |
 | 华为昇腾 910B2 (48 AIV 软 TMU, 真实 UE5 `N=32,768` / `80² @ 65K`) | **0** | `10.7K – 21.5K FPS` | 纯无 TMU 向量 NPU 参考线 |
 

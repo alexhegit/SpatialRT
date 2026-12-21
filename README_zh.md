@@ -23,7 +23,7 @@ SPDX-License-Identifier: Apache-2.0
 
 ## 🔥 最新动态
 
-- [2026/12] 🟥 **合入 AMD ROCm/HIP 后端（[PR #7](https://github.com/xkqin/SpatialRT/pull/7)）：** 特别感谢 [**Motphys**](https://github.com/Motphys) 旗下 [**UniLab**](https://github.com/Motphys/UniLab) 团队及 [**@alexhegit**](https://github.com/alexhegit) 接入 SpatialRT 并贡献独立 Mode-B ROCm/HIP 后端（[`rocm_hip/`](rocm_hip/README.md)），对 CUDA 零侵入；MI300X 达 **46.46 万 FPS**、MI210 达 **10.10 万 FPS**。
+- [2026/12] 🟥 **合入 AMD ROCm/HIP 后端并提速 2.0×（[PR #7](https://github.com/xkqin/SpatialRT/pull/7)、[PR #11](https://github.com/xkqin/SpatialRT/pull/11)）：** 特别感谢 [**Motphys**](https://github.com/Motphys) 旗下 [**UniLab**](https://github.com/Motphys/UniLab) 团队及 [**@alexhegit**](https://github.com/alexhegit) 接入 SpatialRT 并贡献、持续优化独立 Mode-B ROCm/HIP 后端（[`rocm_hip/`](rocm_hip/README.md)），对 CUDA 零侵入；MI300X 已提速至 **92.75 万 FPS**（`1.104 ms` 池化中位数，`160×120` 达 **74.38 万 FPS**），MI210 达 **10.10 万 FPS**。
 - [2026/12] 📖 **发布官方中英文使用与验收指南：** 上线[离线探针采样与烘焙指南](docs/probe_placement_and_baking_guide_zh.md)（[EN](docs/probe_placement_and_baking_guide.md) · [在线文档](https://spatialrt.com/docs/?p=baking-guide-zh)）与[新硬件后端适配与验收标准](docs/backend_qualification_guide_zh.md)（[EN](docs/backend_qualification_guide.md) · [在线文档](https://spatialrt.com/docs/?p=qualification-zh)）。
 - [2026/12] 🚀 **CUDA v4 架构升级：** 通用 6-DoF 提速最高 **2.6×**、临时显存降至 **1/7**；单卡 RTX 4090 达 **279 万 FPS**（`80²`）、**93 万 FPS** 动态（`128²`，最高 **13.1 万并发世界**）、**289 万 FPS** Mode-A，Visual DR 提速 **+43%**（[架构文档](docs/architecture.md)）。
 - [2026/12] ⚡ **合入社区 [PR #5](https://github.com/xkqin/SpatialRT/pull/5)：** 感谢 [**@TATP-233**](https://github.com/TATP-233) 将 Mode-B CUDA 光场渲染提速 **+26%–39%**（单卡 A800 达 **88.9 万 FPS**），欢迎继续提交 PR！
