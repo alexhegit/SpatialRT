@@ -86,6 +86,45 @@ class _CameraDataCompat:
     intrinsic_matrices: torch.Tensor | None = None
 
 
+_UNSET = object()
+
+
+def _validate_cull(value: int) -> None:
+    if not isinstance(value, (int, np.integer)) or value not in (0, 1, 2):
+        raise ValueError("cull_mode must be 0 (both), 1 (back) or 2 (front)")
+
+
+@dataclass(frozen=True)
+class RasterOptions:
+    """Configuration for the default CUDA v5 rasterizer.
+
+    Textures are opt-in per mesh via ``DynamicMeshRegistry.add_link_mesh``;
+    ``cull_mode`` defaults to ``0`` (double-sided) and ``shade`` defaults to
+    ``"compat"``. Pass ``raster="v4"`` to opt out to the legacy CUDA v4 path.
+    """
+
+    fill: str = "gl"
+    probe: str = "cluster"
+    shade: str = "compat"
+    cull_mode: int = 0
+    wrap: bool = True
+    linear: bool = True
+    macro_threshold: int = 16
+
+    def __post_init__(self) -> None:
+        if self.fill not in ("gl", "d3d"):
+            raise ValueError("fill must be gl or d3d")
+        if self.probe not in ("nearest", "cluster"):
+            raise ValueError("probe must be nearest or cluster")
+        if self.shade not in ("compat", "ggx"):
+            raise ValueError("shade must be compat or ggx")
+        _validate_cull(self.cull_mode)
+        if not isinstance(self.macro_threshold, int) or not 0 <= self.macro_threshold <= 0xffffffff:
+            raise ValueError("macro_threshold must be a nonnegative uint32")
+        if not isinstance(self.wrap, bool) or not isinstance(self.linear, bool):
+            raise TypeError("wrap and linear must be bool")
+
+
 class DynamicMeshRegistry:
     """RH meter-space meshes with normalized sRGB color inputs by default.
 
@@ -103,11 +142,35 @@ class DynamicMeshRegistry:
         self.num_links: int = 0
         self.link_names: list[str] = []
 
+        self._textures: list[np.ndarray] = []
+        self._uv: list[np.ndarray | None] = []
+        self._layers: list[int] = []
+        self._cull: list[int] = []
+
+    @property
+    def requires_v5(self) -> bool:
+        return any(self._cull) or any(layer >= 0 for layer in self._layers)
+
+    def add_texture(self, image: np.ndarray) -> int:
+        """Store uint8 RGB(A) with v=0 at row 0, as in cg_opengl_oracle.py glTexImage3D.
+
+        All layers must have the same dimensions. No row reversal or resampling.
+        """
+        img = np.asarray(image)
+        if img.dtype != np.uint8 or img.ndim != 3 or img.shape[2] not in (3, 4) or not img.size:
+            raise ValueError("texture must be a nonempty uint8 [H,W,3] or [H,W,4] array")
+        if self._textures and self._textures[0].shape[:2] != img.shape[:2]:
+            raise ValueError("all texture layers must have identical height and width")
+        rgba = np.full((*img.shape[:2], 4), 255, dtype=np.uint8)
+        rgba[..., :img.shape[2]] = img
+        self._textures.append(rgba)
+        return len(self._textures) - 1
+
     def add_link_mesh(
         self,
         verts_m: np.ndarray,
         tris: np.ndarray,
-        color_rgb: tuple[float, float, float] = (0.82, 0.84, 0.88),
+        color_rgb: tuple[float, float, float] | object = _UNSET,
         roughness: float = 0.40,
         vertex_colors_rgb: np.ndarray | None = None,
         vertex_normals_m: np.ndarray | None = None,
@@ -115,6 +178,10 @@ class DynamicMeshRegistry:
         name: str | None = None,
         *,
         color_space: ColorSpace = "srgb",
+        vertex_uvs: np.ndarray | None = None,
+        texture_image: np.ndarray | None = None,
+        texture_layer: int | None = None,
+        cull_mode: int = 0,
     ) -> int:
         """Register an RH, meter-space mesh.
 
@@ -122,15 +189,41 @@ class DynamicMeshRegistry:
         Defaults to normalized sRGB; already-linear albedo needs explicit
         color_space="linear". Unlit materials (-1.5 <= roughness < 0) bypass
         lighting/tone mapping. Roughness below -1.5 selects a separate oak palette.
+        For textures, split vertices at UV seams and supply a layer or an image.
+        Omitted tint is white for textures and (0.82, 0.84, 0.88) otherwise.
         """
+        _validate_cull(cull_mode)
+        textured = texture_image is not None or texture_layer is not None
+        if textured != (vertex_uvs is not None) or (texture_image is not None and texture_layer is not None):
+            raise ValueError("provide vertex_uvs with exactly one texture_image or texture_layer")
+        if texture_layer is not None and (not isinstance(texture_layer, (int, np.integer))
+                                          or not 0 <= texture_layer < len(self._textures)):
+            raise ValueError("texture_layer must refer to a registered texture")
+        if color_rgb is _UNSET:
+            color_rgb = (1., 1., 1.) if textured else (0.82, 0.84, 0.88)
         validate_color_space(color_space)
         v_m = np.asarray(verts_m, dtype=np.float32).reshape(-1, 3)
-        f_i = np.asarray(tris, dtype=np.int32).reshape(-1, 3)
+        faces = np.asarray(tris)
+        if faces.size and len(v_m):
+            if faces.dtype.kind == "f" and np.all(faces == np.floor(faces)):
+                faces = faces.astype(np.int64)
+            if faces.dtype.kind not in "iu" or faces.min() < 0 or faces.max() >= len(v_m):
+                raise ValueError("triangle indices must be integers in [0,V)")
+        if not np.isfinite(v_m).all():
+            raise ValueError("mesh vertices must be finite")
+        f_i = np.asarray(faces, dtype=np.int32).reshape(-1, 3)
+        uv = None
+        if textured:
+            uv = np.array(vertex_uvs, dtype=np.float32, copy=True)
+            if uv.shape != (len(v_m), 2) or not np.isfinite(uv).all() or not len(f_i) or not len(v_m):
+                raise ValueError("textured meshes need nonempty geometry and finite vertex_uvs of shape (V,2)")
         if len(v_m) == 0 or len(f_i) == 0:
-            return self.add_box_link(
+            lid = self.add_box_link(
                 (0.001, 0.001, 0.001), color_rgb=color_rgb, roughness=roughness,
                 name=name, color_space=color_space,
             )
+            self._cull[lid] = int(cull_mode)
+            return lid
 
         v_lh = np.empty_like(v_m)
         v_lh[:, 0] = v_m[:, 0] * 100.0
@@ -178,6 +271,15 @@ class DynamicMeshRegistry:
             vc = np.tile(color, (len(v_lh), 1))
         col = np.concatenate([material_colors(vc, vr[:, 0], color_space), vr], axis=1)
 
+        if textured:
+            classes = np.where(vr[:, 0] < -1.5, -1, vr[:, 0] >= 0)[f_i]
+            if np.any(classes != classes[:, :1]):
+                raise ValueError("a textured face cannot mix lit, unlit or procedural material classes")
+        if texture_image is not None:
+            texture_layer = self.add_texture(texture_image)
+        self._uv.append(uv)
+        self._layers.append(-1 if texture_layer is None else int(texture_layer))
+        self._cull.append(int(cull_mode))
         lid = self.num_links
         self._v_pos.append(v_lh)
         self._v_nrm.append(nrm)
@@ -268,7 +370,7 @@ class DynamicMeshRegistry:
     def build_dict(self) -> dict[str, np.ndarray | int]:
         if self.num_links == 0:
             self.add_box_link((0.01, 0.01, 0.01), name="_dummy_hidden")
-        return {
+        result = {
             "num_links": self.num_links,
             "num_verts": int(self._v_offset),
             "num_tris": int(sum(len(t) for t in self._tris)),
@@ -278,6 +380,18 @@ class DynamicMeshRegistry:
             "v_link": np.concatenate(self._v_link, axis=0).astype(np.int32),
             "tris": np.concatenate(self._tris, axis=0).astype(np.int32),
         }
+        sizes = [len(t) for t in self._tris]
+        if any(self._cull):
+            result["tri_cull_mode"] = np.repeat(np.asarray(self._cull, dtype=np.uint8), sizes)
+        if any(layer >= 0 for layer in self._layers):
+            result["v_uv"] = np.concatenate([
+                uv if uv is not None else np.zeros((len(v), 2), dtype=np.float32)
+                for uv, v in zip(self._uv, self._v_pos)
+            ])
+            result["link_tex_layer"] = np.asarray(self._layers, dtype=np.int32)
+            result["tri_tex_layer"] = np.repeat(result["link_tex_layer"], sizes)
+            result["textures_rgba_u8"] = np.stack(self._textures)
+        return result
 
 
 def _quat_mul_wxyz(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -539,7 +653,165 @@ def _compute_v4_scratch_plan(
     return min(num_envs, aligned), max_tile_tris, tile_list_is_u16
 
 
-class SplitSpaceSensor:
+class _OptionsV5(ctypes.Structure):
+    _fields_ = (
+        [(field, ctypes.c_uint32) for field in (
+            "bytes", "version", "fill", "probe", "shade", "cull_default", "threshold", "queue_capacity"
+        )]
+        + [(field, ctypes.c_void_p) for field in ("uv", "layer", "cull", "link_layer")]
+        + [("raw_tex", ctypes.c_uint64), ("srgb_tex", ctypes.c_uint64)]
+        + [(field, ctypes.c_void_p) for field in ("queue", "count", "guard_error", "bin_plan")]
+    )
+
+
+def _select_raster(raster, registry, shared=None, *, default_v5: bool = False):
+    if raster == "v4":
+        if registry is not None and registry.requires_v5:
+            raise ValueError("mesh textures and per-link culling require the CUDA v5 rasterizer")
+        if shared is not None and shared.get("mesh_texture_owner") is not None:
+            raise ValueError("shared v5 mesh textures require the CUDA v5 rasterizer")
+        return None
+    if raster is not None and not isinstance(raster, RasterOptions):
+        raise TypeError("raster must be a RasterOptions instance, 'v4', or None")
+    if raster is None and shared is not None and "raster_options" in shared:
+        raster = shared["raster_options"]
+        if raster is None:
+            if registry is not None and registry.requires_v5:
+                return RasterOptions()
+            return None
+    if raster is None and registry is not None and registry.requires_v5:
+        raster = RasterOptions()
+    if raster is None and default_v5:
+        raster = RasterOptions()
+    return raster
+
+
+def _v5_symbols(raster, mode):
+    if raster is None:
+        return ()
+    return (f"spatialrt_cuda_render_{mode}_v5_batch", "spatialrt_cuda_create_mesh_tex_v5",
+            "spatialrt_cuda_destroy_mesh_tex_v5")
+
+
+class _MeshTexture:
+    """Shared owner of both views and the single layered array."""
+
+    def __init__(self, lib, dev, images, options):
+        self.dev = dev
+        self.sampler = options.wrap, options.linear
+        self.images = images
+        self.handles = None
+        create = lib.spatialrt_cuda_create_mesh_tex_v5
+        create.argtypes = ([ctypes.c_void_p] + [ctypes.c_int] * 5
+                           + [ctypes.POINTER(ctypes.c_uint64)] * 3 + [ctypes.c_void_p])
+        create.restype = ctypes.c_int
+        self.destroy = lib.spatialrt_cuda_destroy_mesh_tex_v5
+        self.destroy.argtypes = [ctypes.c_uint64] * 3
+        self.destroy.restype = ctypes.c_int
+        handles = [ctypes.c_uint64() for _ in range(3)]
+        stream = torch.cuda.current_stream(dev)
+        layers, h, w, _ = images.shape
+        err = create(images.data_ptr(), w, h, layers, *self.sampler,
+                     *(ctypes.byref(h) for h in handles), stream.cuda_stream)
+        if err:
+            raise RuntimeError(f"CUDA mesh texture upload failed with cudaError_t={err}")
+        self.handles = tuple(h.value for h in handles)
+        self.streams = {stream}
+        self.ready = stream.record_event()
+
+    def use(self, stream):
+        if stream not in self.streams:
+            stream.wait_event(self.ready)
+            self.streams.add(stream)
+
+    def close(self):
+        if self.handles:
+            with torch.cuda.device(self.dev):
+                for stream in self.streams:
+                    stream.synchronize()
+                err = self.destroy(*self.handles)
+                self.handles = None
+                if err:
+                    raise RuntimeError(f"CUDA texture release failed with cudaError_t={err}")
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass  # CUDA may already have shut down.
+
+
+class _RasterState:
+    """One host descriptor and bounded per-sensor queue, reused across chunks."""
+
+    def __init__(self, sensor, md, tiles, shared=None):
+        cfg = sensor.raster
+        dev = sensor.dev
+        if ctypes.sizeof(_OptionsV5) != 112 or _OptionsV5.uv.offset != 32 or _OptionsV5.guard_error.offset != 96:
+            raise RuntimeError("v5 requires the natural 64-bit options layout")
+        self.fn = getattr(sensor.lib, sensor._fn_v4.__name__.replace("_v4_", "_v5_"))
+        self.fn.argtypes = [*sensor._fn_v4.argtypes[:-1], ctypes.POINTER(_OptionsV5), ctypes.c_void_p]
+        self.fn.restype = ctypes.c_int
+        self.guard_error = torch.zeros(1, dtype=torch.int32, device=dev)
+        opt = self.opt = _OptionsV5(
+            bytes=ctypes.sizeof(_OptionsV5), version=5, fill=cfg.fill == "d3d",
+            probe=cfg.probe == "cluster", shade=cfg.shade == "ggx", cull_default=cfg.cull_mode,
+            threshold=cfg.macro_threshold, guard_error=self.guard_error.data_ptr(),
+        )
+        self.ptr = ctypes.pointer(opt)
+        self.buffers = {}
+        if shared is not None and "v5_buffers" in shared:
+            self.buffers = shared["v5_buffers"]
+            if any(t.device != dev for t in self.buffers.values()):
+                raise ValueError("shared v5 buffers must be on the sensor device")
+        else:
+            for key in ("v_uv", "tri_tex_layer", "tri_cull_mode", "link_tex_layer", "textures_rgba_u8"):
+                if key in md:
+                    self.buffers[key] = torch.from_numpy(md[key]).to(dev).contiguous()
+        self.texture = None
+        if "v_uv" in self.buffers:
+            opt.uv = self.buffers["v_uv"].data_ptr()
+            opt.layer = self.buffers["tri_tex_layer"].data_ptr()
+            opt.link_layer = self.buffers["link_tex_layer"].data_ptr()
+            owner = shared.get("mesh_texture_owner") if shared else None
+            if owner is None or owner.sampler != (cfg.wrap, cfg.linear):
+                owner = _MeshTexture(sensor.lib, dev, self.buffers["textures_rgba_u8"], cfg)
+            self.texture = owner
+            _, opt.raw_tex, opt.srgb_tex = owner.handles
+        if "tri_cull_mode" in self.buffers:
+            self.cull = self.buffers["tri_cull_mode"]
+            if cfg.cull_mode:
+                self.cull = torch.where(self.cull == 0, cfg.cull_mode, self.cull)
+            opt.cull = self.cull.data_ptr()
+        if tiles > 64 and getattr(sensor, "_has_user_dyn", True):
+            # Cap at 6 MiB. Excess reservations execute inline on the producer.
+            opt.queue_capacity = min(2 * sensor.T * sensor._scratch_cams, 1 << 18)
+            self.queue = torch.empty((opt.queue_capacity, 6), dtype=torch.int32, device=dev)
+            self.count = torch.empty(1, dtype=torch.int32, device=dev)
+            opt.queue, opt.count = self.queue.data_ptr(), self.count.data_ptr()
+        self.init_stream = torch.cuda.current_stream(dev)
+        self.ready = self.init_stream.record_event()
+
+    def __call__(self, *args):
+        return self.fn(*args[:-1], self.ptr, args[-1])
+
+    def begin(self):
+        stream = torch.cuda.current_stream(self.guard_error.device)
+        if stream != self.init_stream:
+            stream.wait_event(self.ready)
+        if self.texture:
+            self.texture.use(stream)
+        self.guard_error.zero_()
+
+
+class _RasterSensor:
+    def check_raster_guard(self) -> None:
+        """Synchronize and reject the last v5 frame if any chunk exceeded the 24.8 guard."""
+        if getattr(self, "_v5", None) is not None and self._v5.guard_error.item():
+            raise OverflowError("Invalid v5 frame: nonfinite projection or |Q| > 2**29")
+
+
+class SplitSpaceSensor(_RasterSensor):
     """High-throughput Pure-CUDA SplitSpace RGB-D Sensor (`sm_80` / `sm_86` / `sm_89` / `sm_90+`).
 
     Drop-in compatible with Isaac Lab 2.x & 3.0 (`SensorBase` / `TiledCamera`), MuJoCo, AirSim,
@@ -552,10 +824,14 @@ class SplitSpaceSensor:
         num_envs: int,
         device: str | torch.device = "cuda:0",
         dynamic_meshes: DynamicMeshRegistry | None = None,
-        shared_scene_tensors: dict[str, torch.Tensor] | None = None,
+        shared_scene_tensors: dict[str, object] | None = None,
         visual_dr: VisualDRCfg | None = None,
+        *,
+        raster: RasterOptions | str | None = None,
     ) -> "SplitSpaceSensor":
         if cls is SplitSpaceSensor and str(device).lower().startswith("metal"):
+            if raster is not None or _select_raster(raster, dynamic_meshes, shared_scene_tensors, default_v5=False) is not None:
+                raise NotImplementedError("v5 raster options, mesh textures and culling require CUDA")
             from .metal import MetalSplitSpaceSensor
 
             return object.__new__(MetalSplitSpaceSensor)
@@ -567,8 +843,10 @@ class SplitSpaceSensor:
         num_envs: int,
         device: str | torch.device = "cuda:0",
         dynamic_meshes: DynamicMeshRegistry | None = None,
-        shared_scene_tensors: dict[str, torch.Tensor] | None = None,
+        shared_scene_tensors: dict[str, object] | None = None,
         visual_dr: VisualDRCfg | None = None,
+        *,
+        raster: RasterOptions | str | None = None,
     ) -> None:
         self.cfg = cfg
         self.num_envs = _validate_positive_int("num_envs", num_envs)  # Total camera streams N_cams = N_worlds * cams_per_world
@@ -576,6 +854,7 @@ class SplitSpaceSensor:
         self.num_worlds = max(1, (self.num_envs + self.cams_per_world - 1) // self.cams_per_world)
         self.dev = _normalize_cuda_device(device)
 
+        self.raster = _select_raster(raster, dynamic_meshes, shared_scene_tensors, default_v5=True)
         self.lib = _load_spatialrt_cuda_lib(
             self.dev,
             (
@@ -584,7 +863,7 @@ class SplitSpaceSensor:
                 "spatialrt_cuda_convert_rh_links",
                 "spatialrt_cuda_render_lightfield_v4_batch",
                 "spatialrt_cuda_apply_sensor_dr_batch",
-            ),
+            ) + _v5_symbols(self.raster, "lightfield"),
         )
         self._fn = self.lib.spatialrt_cuda_render_lightfield_batch
         self._fn.argtypes = (
@@ -666,19 +945,34 @@ class SplitSpaceSensor:
         )
         self._fn_sensor_dr.restype = ctypes.c_int
 
-        self._has_user_dyn = dynamic_meshes is not None and dynamic_meshes.num_links > 0
-        reg = dynamic_meshes if self._has_user_dyn else DynamicMeshRegistry()
-        md = reg.build_dict()
-        self.link_names = list(reg.link_names)
-
-        self.num_links = int(md["num_links"])
-        self.V = int(md["num_verts"])
-        self.T = int(md["num_tris"])
         self.W = int(cfg.width)
         self.H = int(cfg.height)
-
+        shared_mesh = shared_scene_tensors is not None and "v5_mesh_info" in shared_scene_tensors
+        if shared_mesh:
+            md = {}
+            self._has_user_dyn, self.num_links, self.V, self.T, names = shared_scene_tensors["v5_mesh_info"]
+            self.link_names = list(names)
+            if dynamic_meshes is not None and dynamic_meshes.num_links and (
+                dynamic_meshes.num_links != self.num_links or dynamic_meshes._v_offset != self.V
+                or sum(map(len, dynamic_meshes._tris)) != self.T
+            ):
+                raise ValueError("shared v5 mesh dimensions differ from the supplied registry")
+        else:
+            self._has_user_dyn = dynamic_meshes is not None and dynamic_meshes.num_links > 0
+            reg = dynamic_meshes if self._has_user_dyn else DynamicMeshRegistry()
+            md = reg.build_dict()
+            self.link_names = list(reg.link_names)
+            self.num_links = int(md["num_links"])
+            self.V = int(md["num_verts"])
+            self.T = int(md["num_tris"])
         with torch.cuda.device(self.dev):
             if shared_scene_tensors is not None:
+                if self.raster is not None and any(
+                    isinstance(t, torch.Tensor) and t.device != self.dev for t in shared_scene_tensors.values()
+                ):
+                    raise ValueError("shared scene tensors must be on the sensor device")
+                if shared_mesh:
+                    torch.cuda.current_stream(self.dev).wait_event(shared_scene_tensors["v5_ready"])
                 self.probes_pos = shared_scene_tensors["probes_pos"]
                 self.probes_rgb = shared_scene_tensors["probes_rgb"]
                 self.probes_rad = shared_scene_tensors["probes_rad"]
@@ -689,6 +983,9 @@ class SplitSpaceSensor:
                 self.v_col = shared_scene_tensors.get("v_col")
                 self.v_link = shared_scene_tensors.get("v_link")
                 self.tris = shared_scene_tensors.get("tris")
+                if self.raster is not None and not shared_mesh:
+                    # Never combine a legacy scene's mesh with unrelated v5 attributes.
+                    self.v_pos = None
             else:
                 cap = np.load(Path(cfg.capsule_path), allow_pickle=False)
                 if "probes_pos_cm" in cap.files:
@@ -820,6 +1117,8 @@ class SplitSpaceSensor:
                 dtype=torch.uint16 if self._tile_list_is_u16 else torch.int32,
                 device=self.dev,
             )
+            self._v5 = _RasterState(self, md, num_tiles, shared_scene_tensors) if self.raster is not None else None
+            self._render_batch = self._v5 or self._fn_v4
             self._lh_poses_scratch = torch.empty(
                 (self._scratch_worlds, self.num_links, 7) if self._has_user_dyn else (1, 1, 7),
                 dtype=torch.float32,
@@ -921,6 +1220,13 @@ class SplitSpaceSensor:
             "v_col": self.v_col,
             "v_link": self.v_link,
             "tris": self.tris,
+            **({
+                "v5_mesh_info": (self._has_user_dyn, self.num_links, self.V, self.T, tuple(self.link_names)),
+                "raster_options": self.raster,
+                "v5_buffers": self._v5.buffers,
+                "mesh_texture_owner": self._v5.texture,
+                "v5_ready": self._v5.ready,
+            } if self._v5 is not None else {"raster_options": None}),
         }
 
     def convert_rh_cam_to_cuda_deg(
@@ -1194,6 +1500,8 @@ class SplitSpaceSensor:
         exp_f = float(self.cfg.exposure_scale)
         max_d_f = float(max_depth_m)
 
+        if self._v5 is not None:
+            self._v5.begin()
         for s in range(0, n_cams, step):
             e = min(n_cams, s + step)
             chunk_n = e - s
@@ -1204,7 +1512,7 @@ class SplitSpaceSensor:
             lmat_ptr = dr.link_mat_dr[w_s:w_e].data_ptr() if (dr is not None and has_dyn and dr.link_mat_dr is not None) else 0
             wlgt_ptr = dr.world_light_dr[w_s:w_e].data_ptr() if (dr is not None and has_dyn and dr.world_light_dr is not None) else 0
             wtbl_ptr = dr.world_table_dr[w_s:w_e].data_ptr() if (dr is not None and has_dyn and dr.world_table_dr is not None) else 0
-            err = self._fn_v4(
+            err = self._render_batch(
                 self.v_pos.data_ptr(),
                 self.v_nrm.data_ptr(),
                 self.v_col.data_ptr(),
@@ -1248,7 +1556,7 @@ class SplitSpaceSensor:
                 stream,
             )
             if err != 0:
-                raise RuntimeError(f"SpatialRT SplitSpace CUDA v4 kernel failed with cudaError_t={err}")
+                raise RuntimeError(f"SpatialRT SplitSpace CUDA v{5 if self._v5 else 4} kernel failed with cudaError_t={err}")
 
         if rgbd and apply_sensor_dr and self.visual_dr is not None and self.visual_dr.cfg.has_sensor_post_dr:
             return self._apply_sensor_post_dr(out_buf, stream)
@@ -1512,6 +1820,8 @@ class SplitSpaceSensor:
         eo_addr = eo.data_ptr() if eo is not None else 0
         dl_addr = dl.data_ptr() if dl is not None else 0
 
+        if self._v5 is not None:
+            self._v5.begin()
         for s in range(0, n_cams, step):
             e = min(n_cams, s + step)
             chunk_n = e - s
@@ -1580,7 +1890,7 @@ class SplitSpaceSensor:
             wlgt_ptr = dr.world_light_dr[w_s:w_e].data_ptr() if (dr is not None and has_3d_dr and has_dyn and dr.world_light_dr is not None) else 0
             wtbl_ptr = dr.world_table_dr[w_s:w_e].data_ptr() if (dr is not None and has_3d_dr and has_dyn and dr.world_table_dr is not None) else 0
 
-            err = self._fn_v4(
+            err = self._render_batch(
                 self.v_pos.data_ptr(),
                 self.v_nrm.data_ptr(),
                 self.v_col.data_ptr(),
@@ -1624,7 +1934,7 @@ class SplitSpaceSensor:
                 stream,
             )
             if err != 0:
-                raise RuntimeError(f"SpatialRT SplitSpace CUDA v4 kernel failed with cudaError_t={err}")
+                raise RuntimeError(f"SpatialRT SplitSpace CUDA v{5 if self._v5 else 4} kernel failed with cudaError_t={err}")
 
         self.data.pos_w = self._pos_w_buf[:n_cams]
         self.data.quat_w_ros = self._quat_w_ros_buf[:n_cams]
@@ -1662,7 +1972,7 @@ class SplitSpaceSensor:
         return self.esdf_collider.query_clearance_m(points_w, env_origins=env_origins)
 
 
-class GBufferSplitSpaceSensor:
+class GBufferSplitSpaceSensor(_RasterSensor):
     """Mode A Live G-Buffer SplitSpace Compositor: fuses live UE 5.8.2 `(bg_rgb, bg_depth_cm)` buffers
     with `N` concurrent dynamic articulated robots & interactive items in GPU HBM.
     """
@@ -1680,8 +1990,11 @@ class GBufferSplitSpaceSensor:
         *,
         max_depth_m: float = 25.0,
         visual_dr: VisualDRCfg | None = None,
+        raster: RasterOptions | str | None = None,
     ) -> "GBufferSplitSpaceSensor":
         if cls is GBufferSplitSpaceSensor and str(device).lower().startswith("metal"):
+            if raster is not None or _select_raster(raster, dynamic_meshes, default_v5=False) is not None:
+                raise NotImplementedError("v5 raster options, mesh textures and culling require CUDA")
             from .metal import MetalGBufferSplitSpaceSensor
 
             return object.__new__(MetalGBufferSplitSpaceSensor)
@@ -1700,8 +2013,10 @@ class GBufferSplitSpaceSensor:
         *,
         max_depth_m: float = 25.0,
         visual_dr: VisualDRCfg | None = None,
+        raster: RasterOptions | str | None = None,
     ) -> None:
         self.dev = _normalize_cuda_device(device)
+        self.raster = _select_raster(raster, dynamic_meshes, default_v5=True)
         self.lib = _load_spatialrt_cuda_lib(
             self.dev,
             (
@@ -1710,7 +2025,7 @@ class GBufferSplitSpaceSensor:
                 "spatialrt_cuda_pack_gbuffer_bg",
                 "spatialrt_cuda_render_gbuffer_v4_batch",
                 "spatialrt_cuda_apply_sensor_dr_batch",
-            ),
+            ) + _v5_symbols(self.raster, "gbuffer"),
         )
         self._fn = self.lib.spatialrt_cuda_render_gbuffer_batch
         self._fn.argtypes = (
@@ -1822,6 +2137,8 @@ class GBufferSplitSpaceSensor:
                 dtype=torch.uint16 if self._tile_list_is_u16 else torch.int32,
                 device=self.dev,
             )
+            self._v5 = _RasterState(self, md, num_tiles) if self.raster is not None else None
+            self._render_batch = self._v5 or self._fn_v4
             self.out_rgb_u8: torch.Tensor | None = None
             self.out_rgbd_f16 = torch.empty((self.max_envs, self.H, self.W, 4), dtype=torch.float16, device=self.dev)
             self.out_obs_rgbd_f16: torch.Tensor | None = None
@@ -1920,6 +2237,8 @@ class GBufferSplitSpaceSensor:
         u16_i = 1 if self._tile_list_is_u16 else 0
         mode_i = 1 if rgbd else 0
 
+        if self._v5 is not None:
+            self._v5.begin()
         for s in range(0, n_cams, step):
             e = min(n_cams, s + step)
             chunk_n = e - s
@@ -1929,7 +2248,7 @@ class GBufferSplitSpaceSensor:
             lmat_ptr = dr.link_mat_dr[w_s:w_e].data_ptr() if (dr is not None and dr.link_mat_dr is not None) else 0
             wlgt_ptr = dr.world_light_dr[w_s:w_e].data_ptr() if (dr is not None and dr.world_light_dr is not None) else 0
             wtbl_ptr = dr.world_table_dr[w_s:w_e].data_ptr() if (dr is not None and dr.world_table_dr is not None) else 0
-            err = self._fn_v4(
+            err = self._render_batch(
                 self.v_pos.data_ptr(),
                 self.v_nrm.data_ptr(),
                 self.v_col.data_ptr(),
@@ -1963,7 +2282,7 @@ class GBufferSplitSpaceSensor:
                 stream,
             )
             if err != 0:
-                raise RuntimeError(f"SpatialRT GBuffer CUDA v4 kernel failed with cudaError_t={err}")
+                raise RuntimeError(f"SpatialRT GBuffer CUDA v{5 if self._v5 else 4} kernel failed with cudaError_t={err}")
 
         if rgbd and apply_sensor_dr and self.visual_dr is not None and self.visual_dr.cfg.has_sensor_post_dr:
             if self.out_obs_rgbd_f16 is None or self.out_obs_rgbd_f16.shape[0] < n_cams:

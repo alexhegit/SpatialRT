@@ -150,7 +150,13 @@ class MetalSplitSpaceSensor(SplitSpaceSensor):
         dynamic_meshes: DynamicMeshRegistry | None = None,
         shared_scene_tensors: dict[str, Any] | None = None,
         visual_dr: Any = None,
+        *,
+        raster=None,
     ) -> None:
+        from .splitspace import _select_raster
+
+        if raster is not None or _select_raster(raster, dynamic_meshes, shared_scene_tensors, default_v5=False) is not None:
+            raise NotImplementedError("v5 raster options, mesh textures and culling require CUDA")
         if visual_dr is not None:
             raise NotImplementedError("VisualDRCfg is currently supported on the CUDA backend only.")
         self.visual_dr = None
@@ -409,7 +415,12 @@ class MetalGBufferSplitSpaceSensor(GBufferSplitSpaceSensor):
         *,
         max_depth_m: float = 25.0,
         visual_dr: Any = None,
+        raster=None,
     ) -> None:
+        from .splitspace import _select_raster
+
+        if raster is not None or _select_raster(raster, dynamic_meshes, default_v5=False) is not None:
+            raise NotImplementedError("v5 raster options, mesh textures and culling require CUDA")
         if visual_dr is not None:
             raise NotImplementedError("VisualDRCfg is currently supported on the CUDA backend only.")
         self.visual_dr = None

@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from .ops.esdf import ESDFCollider
     from .ops.splitspace import (
         DynamicMeshRegistry,
+        RasterOptions,
         GBufferSplitSpaceSensor,
         RoboLabCameraCfg,
         RoboLabCudaCamera,
@@ -53,6 +54,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "get_runtime_diagnostics": (".ops.compiler", "get_runtime_diagnostics"),
     "ESDFCollider": (".ops.esdf", "ESDFCollider"),
     "DynamicMeshRegistry": (".ops.splitspace", "DynamicMeshRegistry"),
+    "RasterOptions": (".ops.splitspace", "RasterOptions"),
     "srgb_to_linear": (".ops.color", "srgb_to_linear"),
     "linear_to_srgb": (".ops.color", "linear_to_srgb"),
     "SplitSpaceCameraCfg": (".ops.splitspace", "SplitSpaceCameraCfg"),
