@@ -2198,6 +2198,7 @@ __device__ __forceinline__ float3 rh_quat_rotate_wxyz(float4 q, float3 v) {
     return f3_add(v, f3_add(f3_mul(tt, q.x), f3_cross(qv, tt)));
 }
 
+template<bool ORIG_PER_WORLD>
 __global__ void k_prepare_isaac_cameras(
     const float* __restrict__ base_pos_w,
     const float* __restrict__ base_quat_wxyz,
@@ -2223,12 +2224,15 @@ __global__ void k_prepare_isaac_cameras(
     int i = int(blockIdx.x * blockDim.x + threadIdx.x);
     if (i >= N_cams) return;
 
+    const int wi = (cams_per_world > 1) ? (i / cams_per_world) : i;
+
     const float* bp = base_pos_w + size_t(i) * base_pos_stride0;
     const float* bq = base_quat_wxyz + size_t(i) * base_quat_stride0;
 
     float3 orig = make_float3(0.0f, 0.0f, 0.0f);
     if (env_origins != nullptr) {
-        const float* eo = env_origins + size_t(i) * env_orig_stride0;
+        const int orig_row = ORIG_PER_WORLD ? wi : i;
+        const float* eo = env_origins + size_t(orig_row) * env_orig_stride0;
         orig = make_float3(eo[0], eo[1], eo[2]);
     }
 
@@ -2313,13 +2317,14 @@ __global__ void k_prepare_isaac_cameras(
         oc.cy    = 0.5f * float(H);
     }
     oc.bg_idx    = 0;
-    oc.world_idx = (cams_per_world > 1) ? (i / cams_per_world) : i;
+    oc.world_idx = wi;
     oc.pad3[0]   = 0;
     oc.pad3[1]   = 0;
     out_cams[i]  = oc;
 }
 
-SPATIALRT_API int spatialrt_cuda_prepare_isaac_cameras(
+template<bool ORIG_PER_WORLD>
+static int launch_prepare_isaac_cameras(
     const float* base_pos_w,
     const float* base_quat_wxyz,
     const float* env_origins,
@@ -2348,7 +2353,7 @@ SPATIALRT_API int spatialrt_cuda_prepare_isaac_cameras(
     float default_focal = 0.5f * float(W) / tanf(0.5f * fov_deg * deg2rad);
     int k_cams = (cams_per_world > 1) ? cams_per_world : 1;
     unsigned int blocks = static_cast<unsigned int>((N_cams + 255) / 256);
-    k_prepare_isaac_cameras<<<blocks, 256, 0, stream>>>(
+    k_prepare_isaac_cameras<ORIG_PER_WORLD><<<blocks, 256, 0, stream>>>(
         base_pos_w, base_quat_wxyz, env_origins, ext_pos_delta_m, ext_quat_delta, cam_intrinsics_dr,
         out_cams, out_pos_w, out_quat_w_ros,
         N_cams, W, H, default_focal, k_cams, is_opengl,
@@ -2357,6 +2362,70 @@ SPATIALRT_API int spatialrt_cuda_prepare_isaac_cameras(
         base_pos_stride0, base_quat_stride0, env_orig_stride0
     );
     return int(cudaGetLastError());
+}
+
+SPATIALRT_API int spatialrt_cuda_prepare_isaac_cameras(
+    const float* base_pos_w,
+    const float* base_quat_wxyz,
+    const float* env_origins,
+    const float* ext_pos_delta_m,
+    const float* ext_quat_delta,
+    const float* cam_intrinsics_dr,
+    SpatialRTCam* out_cams,
+    float* out_pos_w,
+    float* out_quat_w_ros,
+    int N_cams,
+    int W,
+    int H,
+    float fov_deg,
+    int cams_per_world,
+    int is_opengl,
+    float off_px, float off_py, float off_pz,
+    float off_qw, float off_qx, float off_qy, float off_qz,
+    int base_pos_stride0,
+    int base_quat_stride0,
+    int env_orig_stride0,
+    void* stream_ptr
+) {
+    return launch_prepare_isaac_cameras<false>(
+        base_pos_w, base_quat_wxyz, env_origins, ext_pos_delta_m, ext_quat_delta, cam_intrinsics_dr,
+        out_cams, out_pos_w, out_quat_w_ros,
+        N_cams, W, H, fov_deg, cams_per_world, is_opengl,
+        off_px, off_py, off_pz, off_qw, off_qx, off_qy, off_qz,
+        base_pos_stride0, base_quat_stride0, env_orig_stride0, stream_ptr
+    );
+}
+
+SPATIALRT_API int spatialrt_cuda_prepare_isaac_cameras_world_origins(
+    const float* base_pos_w,
+    const float* base_quat_wxyz,
+    const float* env_origins,
+    const float* ext_pos_delta_m,
+    const float* ext_quat_delta,
+    const float* cam_intrinsics_dr,
+    SpatialRTCam* out_cams,
+    float* out_pos_w,
+    float* out_quat_w_ros,
+    int N_cams,
+    int W,
+    int H,
+    float fov_deg,
+    int cams_per_world,
+    int is_opengl,
+    float off_px, float off_py, float off_pz,
+    float off_qw, float off_qx, float off_qy, float off_qz,
+    int base_pos_stride0,
+    int base_quat_stride0,
+    int env_orig_stride0,
+    void* stream_ptr
+) {
+    return launch_prepare_isaac_cameras<true>(
+        base_pos_w, base_quat_wxyz, env_origins, ext_pos_delta_m, ext_quat_delta, cam_intrinsics_dr,
+        out_cams, out_pos_w, out_quat_w_ros,
+        N_cams, W, H, fov_deg, cams_per_world, is_opengl,
+        off_px, off_py, off_pz, off_qw, off_qx, off_qy, off_qz,
+        base_pos_stride0, base_quat_stride0, env_orig_stride0, stream_ptr
+    );
 }
 
 __global__ void k_convert_rh_links(

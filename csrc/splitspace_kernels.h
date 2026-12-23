@@ -263,7 +263,35 @@ SPATIALRT_API int spatialrt_cuda_pack_gbuffer_bg(
 // Fused single-kernel Isaac/MuJoCo camera state prep: converts right-handed meter poses +
 // quaternions (+ optional env_origins, mount offset, extrinsics DR, intrinsics DR) directly
 // into gimbal-lock-free SpatialRTCam structs in one CUDA launch.
+// `spatialrt_cuda_prepare_isaac_cameras` indexes `env_origins` per camera (`i * env_orig_stride0`;
+// use `env_orig_stride0 == 0` for broadcast `(3,)` / `(1, 3)` origins).
+// `spatialrt_cuda_prepare_isaac_cameras_world_origins` indexes `env_origins` per world
+// (`(i / cams_per_world) * env_orig_stride0`) via compile-time template specialization.
 SPATIALRT_API int spatialrt_cuda_prepare_isaac_cameras(
+    const float* base_pos_w,
+    const float* base_quat_wxyz,
+    const float* env_origins,
+    const float* ext_pos_delta_m,
+    const float* ext_quat_delta,
+    const float* cam_intrinsics_dr,
+    SpatialRTCam* out_cams,
+    float* out_pos_w,
+    float* out_quat_w_ros,
+    int N_cams,
+    int W,
+    int H,
+    float fov_deg,
+    int cams_per_world,
+    int is_opengl,
+    float off_px, float off_py, float off_pz,
+    float off_qw, float off_qx, float off_qy, float off_qz,
+    int base_pos_stride0,
+    int base_quat_stride0,
+    int env_orig_stride0,
+    void* stream_ptr
+);
+
+SPATIALRT_API int spatialrt_cuda_prepare_isaac_cameras_world_origins(
     const float* base_pos_w,
     const float* base_quat_wxyz,
     const float* env_origins,
