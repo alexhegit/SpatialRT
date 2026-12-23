@@ -130,7 +130,7 @@ class TestSpatialRTVisualDRGPU(unittest.TestCase):
         dr_cfg.depth_edge_dropout_prob = 0.75
         dr_cfg.depth_patch_dropout_prob = 0.10
         cfg = SplitSpaceCameraCfg(capsule_path=self.cap_path, width=96, height=96, fov_deg=75.0, visual_dr=dr_cfg)
-        sensor = SplitSpaceSensor(cfg, num_envs=n, device=self.dev, dynamic_meshes=reg)
+        sensor = SplitSpaceSensor(cfg, num_envs=n, device=self.dev, dynamic_meshes=reg, raster="v4")
 
         pos = torch.zeros((n, 3), dtype=torch.float32, device=self.dev)
         pos[:, 0] = -0.80
@@ -388,7 +388,7 @@ class TestSpatialRTVisualDRGPU(unittest.TestCase):
         cfg = SplitSpaceCameraCfg(
             capsule_path=self.cap_path, width=64, height=64, fov_deg=78.0, offset_pos=(0.0, 0.0, 0.0)
         )
-        sensor = SplitSpaceSensor(cfg, num_envs=n, device=self.dev, dynamic_meshes=reg)
+        sensor = SplitSpaceSensor(cfg, num_envs=n, device=self.dev, dynamic_meshes=reg, raster="v4")
 
         # 1. Arbitrary moving 6-DoF trajectories (distinct positions, yaws, pitches, rolls)
         t = torch.linspace(0.0, 2.0 * math.pi, n, device=self.dev)
@@ -444,13 +444,17 @@ class TestSpatialRTVisualDRGPU(unittest.TestCase):
         self.assertGreaterEqual(psnr, 44.0)
         self.assertLessEqual(dep_p95_mm, 15.0)
 
-        # 2. Gimbal-lock-free nadir check (pitch = +90 deg straight down in ROS & OpenGL conventions)
+        # 2. Gimbal-lock-free nadir check (pitch = +90 deg straight down in ROS & OpenGL conventions) on both v4 and default v5
         s45 = math.sqrt(0.5)
         nadir_pos = torch.tensor([[0.0, 0.0, 2.2]] * 4, dtype=torch.float32, device=self.dev)
         nadir_quat = torch.tensor([[s45, 0.0, s45, 0.0]] * 4, dtype=torch.float32, device=self.dev)
         out_nadir = sensor.render_from_isaac_states(nadir_pos, nadir_quat)
         self.assertTrue(bool(torch.isfinite(out_nadir).all().item()))
         self.assertGreater(float(out_nadir[..., 3].float().mean().item()), 0.5)
+        sensor_v5 = SplitSpaceSensor(cfg, num_envs=4, device=self.dev, dynamic_meshes=reg)
+        out_nadir_v5 = sensor_v5.render_from_isaac_states(nadir_pos, nadir_quat)
+        self.assertTrue(bool(torch.isfinite(out_nadir_v5).all().item()))
+        self.assertGreater(float(out_nadir_v5[..., 3].float().mean().item()), 0.5)
 
         # 3. Mode A v4 multi-view GBuffer (B=4) + 12-link contact shadows vs legacy GBuffer kernel
         reg12 = DynamicMeshRegistry()
@@ -458,7 +462,7 @@ class TestSpatialRTVisualDRGPU(unittest.TestCase):
             reg12.add_box_link((0.10, 0.10, 0.16), color_rgb=(0.3 + 0.05 * i, 0.5, 0.8 - 0.04 * i), name=f"link_{i}")
         bg_rgb = np.stack([np.full((64, 64, 3), 90 + 30 * b, dtype=np.uint8) for b in range(4)], axis=0)
         bg_depth = np.stack([np.full((64, 64), 200.0 + 25.0 * b, dtype=np.float32) for b in range(4)], axis=0)
-        gs = GBufferSplitSpaceSensor(reg12, bg_rgb, bg_depth, max_envs=8, fov_deg=78.0, device=self.dev)
+        gs = GBufferSplitSpaceSensor(reg12, bg_rgb, bg_depth, max_envs=8, fov_deg=78.0, device=self.dev, raster="v4")
         g_poses = torch.zeros((8, 12, 7), dtype=torch.float32, device=self.dev)
         g_poses[:, :, 6] = 1.0
         for li in range(12):

@@ -13,6 +13,7 @@ _LAZY_OPS: dict[str, tuple[str, str]] = {
     "get_runtime_diagnostics": (".compiler", "get_runtime_diagnostics"),
     "ESDFCollider": (".esdf", "ESDFCollider"),
     "DynamicMeshRegistry": (".splitspace", "DynamicMeshRegistry"),
+    "RasterOptions": (".splitspace", "RasterOptions"),
     "SplitSpaceCameraCfg": (".splitspace", "SplitSpaceCameraCfg"),
     "SplitSpaceSensor": (".splitspace", "SplitSpaceSensor"),
     "GBufferSplitSpaceSensor": (".splitspace", "GBufferSplitSpaceSensor"),

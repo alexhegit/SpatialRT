@@ -136,6 +136,7 @@ def ensure_spatialrt_cuda_lib(
     cmd = [
         nvcc,
         "-O3",
+        "-std=c++17",
         f"-arch={arch}",
         "--use_fast_math",
         "--shared",

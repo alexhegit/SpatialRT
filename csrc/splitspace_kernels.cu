@@ -3741,3 +3741,1651 @@ SPATIALRT_API int spatialrt_cuda_render_gbuffer_v4_batch(
 
     return int(cudaGetLastError());
 }
+
+#include <math_constants.h>
+#include <limits.h>
+
+// -----------------------------------------------------------------------------
+// CG-Pro v5. The scratch layout is shared with v4, its interpretation is not.
+// -----------------------------------------------------------------------------
+static_assert(sizeof(SpatialRTOptionsV5) == 112 && offsetof(SpatialRTOptionsV5, uv) == 32);
+static_assert(sizeof(SpatialRTProjVert) == 32 && sizeof(SpatialRTCam) == 80);
+
+SPATIALRT_API int spatialrt_cuda_destroy_mesh_tex_v5(uint64_t array_handle, uint64_t raw, uint64_t srgb) {
+    cudaError_t a = raw ? cudaDestroyTextureObject(raw) : cudaSuccess;
+    cudaError_t b = srgb ? cudaDestroyTextureObject(srgb) : cudaSuccess;
+    cudaError_t c = array_handle ? cudaFreeArray(reinterpret_cast<cudaArray_t>(array_handle)) : cudaSuccess;
+    return int(a ? a : b ? b : c);
+}
+
+SPATIALRT_API int spatialrt_cuda_create_mesh_tex_v5(
+    const uint8_t* rgba_device, int w, int h, int layers, int wrap, int linear,
+    uint64_t* array_out, uint64_t* raw_out, uint64_t* srgb_out, void* stream
+) {
+    if (!array_out || !raw_out || !srgb_out || !rgba_device || w <= 0 || h <= 0 || layers <= 0)
+        return int(cudaErrorInvalidValue);
+    *array_out = *raw_out = *srgb_out = 0;
+    cudaArray_t array = nullptr;
+    cudaChannelFormatDesc channel = cudaCreateChannelDesc<uchar4>();
+    cudaExtent extent = make_cudaExtent(w, h, layers);
+    cudaError_t err = cudaMalloc3DArray(&array, &channel, extent, cudaArrayLayered);
+    if (err) return int(err);
+    cudaMemcpy3DParms copy{};
+    copy.srcPtr = make_cudaPitchedPtr(const_cast<uint8_t*>(rgba_device), size_t(w)*4, size_t(w)*4, h);
+    copy.dstArray = array;
+    copy.extent = extent;
+    copy.kind = cudaMemcpyDeviceToDevice;
+    err = cudaMemcpy3DAsync(&copy, reinterpret_cast<cudaStream_t>(stream));
+    cudaResourceDesc resource{};
+    resource.resType = cudaResourceTypeArray;
+    resource.res.array.array = array;
+    cudaTextureDesc view{};
+    view.addressMode[0] = view.addressMode[1] = wrap ? cudaAddressModeWrap : cudaAddressModeClamp;
+    view.filterMode = linear ? cudaFilterModeLinear : cudaFilterModePoint;
+    view.readMode = cudaReadModeNormalizedFloat;
+    view.normalizedCoords = 1;
+    cudaTextureObject_t raw = 0, srgb = 0;
+    if (!err) err = cudaCreateTextureObject(&raw, &resource, &view, nullptr);
+    view.sRGB = 1;
+    if (!err) err = cudaCreateTextureObject(&srgb, &resource, &view, nullptr);
+    if (err) {
+        spatialrt_cuda_destroy_mesh_tex_v5(reinterpret_cast<uint64_t>(array), raw, srgb);
+        return int(err);
+    }
+    *array_out = reinterpret_cast<uint64_t>(array);
+    *raw_out = raw;
+    *srgb_out = srgb;
+    return 0;
+}
+
+#include <type_traits>
+#define V5_INLINE __device__ __forceinline__
+
+V5_INLINE float3 clamp_rgb_v5(float3 c) {
+    return make_float3(__saturatef(c.x), __saturatef(c.y), __saturatef(c.z));
+}
+
+V5_INLINE void material_v5(float3& base, float& rough, const float* lm) {
+    float3 color = make_float3(lm[0], lm[1], lm[2]);
+    if (lm[3] >= 0) {
+        base = clamp_rgb_v5(color);
+        if (rough >= 0) rough = fminf(fmaxf(lm[3], 0.03f), 0.98f);
+        else base = make_float3(linear_to_srgb(base.x), linear_to_srgb(base.y), linear_to_srgb(base.z));
+    } else {
+        base = clamp_rgb_v5(make_float3(base.x*color.x, base.y*color.y, base.z*color.z));
+        if (rough >= 0) rough = fminf(fmaxf(rough + (-lm[3] - 1.0f), 0.03f), 0.98f);
+    }
+}
+
+// GGX NDF, separable Smith masking and Schlick dielectric Fresnel.
+// Return diffuse and specular factors including the incident cosine.
+V5_INLINE float2 ggx_v5(float3 n, float3 v, float3 l, float rough) {
+    float3 h = f3_norm(f3_add(l, v));
+    float nv = fmaxf(1e-5f, f3_dot(n, v)), nl = __saturatef(f3_dot(n, l));
+    float nh = __saturatef(f3_dot(n, h));
+    float alpha = fmaxf(0.001f, rough * rough), a2 = alpha * alpha;
+    float d = (1.f - nh * nh) + nh * nh * a2;
+    float D = a2 / (3.14159265f * d * d);
+    float F = 0.04f + 0.96f * powf(1.f - __saturatef(f3_dot(v, h)), 5.f);
+    float gv = nv + sqrtf(a2 + (1.f - a2) * nv * nv);
+    float gl = nl + sqrtf(a2 + (1.f - a2) * nl * nl);
+    return make_float2(nl * (1.f - F) / 3.14159265f, nl * D * F / (gv * gl));
+}
+
+V5_INLINE float3 lighting_v5(float3 base_c, float rough, float3 wn, float3 v_dir,
+                            float exp_scale, const float* wl, bool ggx) {
+    if (f3_dot(wn, v_dir) < 0.0f) wn = f3_mul(wn, -1.0f);
+    float3 l_sun = f3_norm(make_float3(-0.48f, -0.36f, 0.80f));
+    float exp_eff = exp_scale;
+    if (wl) {
+        l_sun = f3_norm(make_float3(wl[0], wl[1], wl[2]));
+        exp_eff *= wl[3];
+    }
+
+    float3 l_fill = f3_norm(make_float3(0.42f, 0.55f, 0.72f));
+
+    float ndl1 = fmaxf(f3_dot(wn, l_sun), 0.0f);
+    float ndl2 = fmaxf(f3_dot(wn, l_fill), 0.0f);
+    float hemi = 0.5f * wn.z + 0.5f;
+
+    float3 amb = make_float3(
+        0.30f + 0.16f * hemi + 0.08f * (1.0f - hemi),
+        0.31f + 0.16f * hemi + 0.06f * (1.0f - hemi),
+        0.33f + 0.17f * hemi + 0.03f * (1.0f - hemi)
+    );
+    float diff1 = 0.68f * ndl1;
+    float diff2 = 0.28f * ndl2;
+
+    float3 h1 = f3_norm(f3_add(l_sun, v_dir));
+    float spec_pow = fmaxf(8.0f, 96.0f * (1.0f - rough));
+    float spec = (0.06f + 0.12f * (1.0f - rough)) * powf(fmaxf(f3_dot(wn, h1), 0.0f), spec_pow);
+    if (ggx) {
+        float2 sun = ggx_v5(wn, v_dir, l_sun, rough);
+        float2 fill = ggx_v5(wn, v_dir, l_fill, rough);
+        diff1 = 0.68f * sun.x;
+        diff2 = 0.28f * fill.x;
+        spec = 0.68f * sun.y + 0.28f * fill.y;
+    }
+
+    float lin_r = base_c.x * (amb.x + diff1 * 1.04f + diff2 * 0.94f) + spec;
+    float lin_g = base_c.y * (amb.y + diff1 * 1.00f + diff2 * 0.97f) + spec;
+    float lin_b = base_c.z * (amb.z + diff1 * 0.94f + diff2 * 1.04f) + spec;
+
+    return make_float3(aces_tonemap_srgb(lin_r, exp_eff), aces_tonemap_srgb(lin_g, exp_eff),
+                       aces_tonemap_srgb(lin_b, exp_eff));
+}
+
+template<bool UseDR, bool HasMeshTex>
+__global__ void k_project_and_shade_verts_v5(
+    const float* __restrict__ v_pos,
+    const float* __restrict__ v_nrm,
+    const float* __restrict__ v_col,
+    const int* __restrict__ v_link,
+    const float* __restrict__ poses,
+    const SpatialRTCam* __restrict__ cams,
+    const float* __restrict__ link_mat_dr,
+    const float* __restrict__ world_light_dr,
+    SpatialRTProjVert* __restrict__ out_pv,
+    int N_cams,
+    int V,
+    int L,
+    float exp_scale,
+    const int* link_layer
+) {
+    size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = size_t(N_cams) * size_t(V);
+    if (idx >= total) return;
+    int cam_i = int(idx / size_t(V));
+    int vid = int(idx - size_t(cam_i) * size_t(V));
+
+    const SpatialRTCam cam = cams[cam_i];
+    int world_i = cam.world_idx;
+    int lid = v_link[vid];
+    const float* tf = poses + (size_t(world_i) * L + lid) * 7;
+    float3 p_link = make_float3(tf[0], tf[1], tf[2]);
+    float4 q_link = make_float4(tf[3], tf[4], tf[5], tf[6]);
+
+    float3 lp = make_float3(v_pos[vid * 3 + 0], v_pos[vid * 3 + 1], v_pos[vid * 3 + 2]);
+    float3 ln = make_float3(v_nrm[vid * 3 + 0], v_nrm[vid * 3 + 1], v_nrm[vid * 3 + 2]);
+
+    float3 wp = f3_add(p_link, spatialrt_quat_rotate(q_link, lp));
+    float3 wn = f3_norm(spatialrt_quat_rotate(q_link, ln));
+
+    float3 eye = make_float3(cam.eye[0], cam.eye[1], cam.eye[2]);
+    float3 fwd = make_float3(cam.fwd[0], cam.fwd[1], cam.fwd[2]);
+    float3 right = make_float3(cam.right[0], cam.right[1], cam.right[2]);
+    float3 up = make_float3(cam.up[0], cam.up[1], cam.up[2]);
+
+    float3 rel = f3_sub(wp, eye);
+    float z_cm = f3_dot(rel, fwd);
+
+    SpatialRTProjVert pv;
+    pv.z_cm = z_cm;
+    pv.inv_z = z_cm >= NEAR_CLIP_CM ? __fdiv_rn(1.f, z_cm) : 0.f;
+    pv.sx = cam.cx * z_cm + cam.focal * f3_dot(rel, right);
+    pv.sy = cam.cy * z_cm - cam.focal * f3_dot(rel, up);
+
+    float3 color = make_float3(v_col[vid*4], v_col[vid*4+1], v_col[vid*4+2]);
+    float rough = v_col[vid*4+3];
+    pv.pad = 0;
+    if (rough < -1.5f) {
+        pv.pad = -2.f;
+    } else if (HasMeshTex && link_layer[lid] >= 0) {
+        pv.pad = rough;
+        if (rough >= 0) color = wn;
+    } else {
+        if (UseDR && link_mat_dr)
+            material_v5(color, rough, link_mat_dr + (size_t(world_i)*L + lid)*4);
+        const float* wl = UseDR && world_light_dr ? world_light_dr + size_t(world_i)*4 : nullptr;
+        color = rough < 0 ? clamp_rgb_v5(color) :
+            lighting_v5(color, rough, wn, f3_norm(f3_mul(rel, -1.f)), exp_scale, wl, false);
+    }
+    pv.r = color.x;
+    pv.g = color.y;
+    pv.b = color.z;
+    out_pv[idx] = pv;
+}
+
+// Unused fields are eliminated in binning and depth-only setup.
+struct VertexV5 {
+    float x, y, z, iz;
+    float3 attr;
+    float rough;
+    float2 uv;
+    float3 tint;
+    int2 q;
+};
+
+V5_INLINE VertexV5 vertex_v5(const SpatialRTProjVert* pv, int i, const float* uv, const float* col) {
+    SpatialRTProjVert p = pv[i];
+    VertexV5 v{};
+    v.x = p.sx; v.y = p.sy; v.z = p.z_cm; v.iz = p.inv_z;
+    v.attr = make_float3(p.r, p.g, p.b);
+    v.rough = p.pad;
+    if (uv) {
+        v.uv = make_float2(uv[i*2], uv[i*2+1]);
+        v.tint = make_float3(col[i*4], col[i*4+1], col[i*4+2]);
+    }
+    return v;
+}
+
+V5_INLINE float3 lerp3_v5(float3 a, float3 b, float t) {
+    return make_float3(fmaf(t,b.x-a.x,a.x), fmaf(t,b.y-a.y,a.y), fmaf(t,b.z-a.z,a.z));
+}
+
+// Always interpolate from outside to inside, independent of shared edge direction.
+V5_INLINE VertexV5 intersection_v5(VertexV5 a, VertexV5 b) {
+    if (b.z == NEAR_CLIP_CM) return b;
+    float t = __fdiv_rn(NEAR_CLIP_CM - a.z, b.z - a.z);
+    VertexV5 v{};
+    v.z = NEAR_CLIP_CM;
+    v.iz = __fdiv_rn(1.f, NEAR_CLIP_CM);
+    v.x = fmaf(t,b.x-a.x,a.x);
+    v.y = fmaf(t,b.y-a.y,a.y);
+    v.attr = lerp3_v5(a.attr,b.attr,t);
+    v.rough = fmaf(t,b.rough-a.rough,a.rough);
+    v.uv = make_float2(fmaf(t,b.uv.x-a.uv.x,a.uv.x), fmaf(t,b.uv.y-a.uv.y,a.uv.y));
+    v.tint = lerp3_v5(a.tint,b.tint,t);
+    return v;
+}
+
+V5_INLINE bool clip_near_triangle_v5(VertexV5& a, VertexV5& b, VertexV5& c, int piece) {
+    bool ia = a.z >= NEAR_CLIP_CM, ib = b.z >= NEAR_CLIP_CM, ic = c.z >= NEAR_CLIP_CM;
+    if (ia == ib && ib == ic) return ia && !piece;
+    // Rotate so the isolated vertex is A. Restore the polygon start for a quad.
+    int rot = ib == ic ? 0 : ia == ic ? 1 : 2;
+    if (rot == 1) { VertexV5 t = a; a = b; b = c; c = t; }
+    if (rot == 2) { VertexV5 t = c; c = b; b = a; a = t; }
+    if (a.z >= NEAR_CLIP_CM) {
+        if (piece || a.z == NEAR_CLIP_CM) return false;
+        b = intersection_v5(b,a);
+        c = intersection_v5(c,a);
+        return true;
+    }
+    VertexV5 ca = intersection_v5(a,c), ab = intersection_v5(a,b);
+    if (b.z == NEAR_CLIP_CM || c.z == NEAR_CLIP_CM) {
+        a = b.z == NEAR_CLIP_CM ? ca : ab;
+        return !piece;
+    }
+    // Original Sutherland-Hodgman order: ca,ab,b,c / c,ca,ab,b / ab,b,c,ca.
+    if (rot == 0) {
+        a = ca;
+        if (!piece) { c = b; b = ab; }
+    } else if (rot == 1) {
+        a = c;
+        c = piece ? b : ab;
+        b = piece ? ab : ca;
+    } else {
+        a = ab;
+        if (piece) { b = c; c = ca; }
+    }
+    return true;
+}
+
+V5_INLINE bool snap_v5(VertexV5& v) {
+    float x = 256.f * __fdiv_rn(v.x, v.z), y = 256.f * __fdiv_rn(v.y, v.z);
+    if (!(fabsf(x) <= (1<<29) && fabsf(y) <= (1<<29))) return false;
+    v.q = make_int2(__float2int_rn(x), __float2int_rn(y));
+    return true;
+}
+
+V5_INLINE int64_t edge_v5(int2 a, int2 b, int2 p) {
+    return int64_t(b.x-a.x)*(p.y-a.y) - int64_t(b.y-a.y)*(p.x-a.x);
+}
+
+V5_INLINE int bias_v5(int dx, int dy, int fill) {
+    return !(dy < 0 || (dy == 0 && (fill ? dx > 0 : dx < 0)));
+}
+
+// Keep queue, upload and ABI-only fields out of raster kernels.
+struct RasterArgsV5 {
+    const float* uv;
+    const int* layer;
+    const uint8_t* cull;
+    unsigned* guard_error;
+    uint64_t raw_tex, srgb_tex;
+    uint8_t fill, probe, shade, cull_default;
+
+    explicit RasterArgsV5(const SpatialRTOptionsV5& o)
+        : uv(o.uv), layer(o.layer), cull(o.cull), guard_error(o.guard_error),
+          raw_tex(o.raw_tex), srgb_tex(o.srgb_tex), fill(o.fill), probe(o.probe),
+          shade(o.shade), cull_default(o.cull_default) {}
+};
+
+struct TriV5 { VertexV5 a,b,c; int64_t area; };
+
+V5_INLINE bool setup_tri_v5(TriV5& t, const SpatialRTProjVert* pv, const int* tris,
+                            int entry, const RasterArgsV5& opt, const float* col = nullptr) {
+    int tid = entry >> 1;
+    const int* f = tris + 3*tid;
+    const float* uv = col ? opt.uv : nullptr;
+    t.a = vertex_v5(pv, f[0], uv, col);
+    t.b = vertex_v5(pv, f[1], uv, col);
+    t.c = vertex_v5(pv, f[2], uv, col);
+    if (!(isfinite(t.a.z) && isfinite(t.b.z) && isfinite(t.c.z))) {
+        atomicExch(opt.guard_error, 1u);
+        return false;
+    }
+    if (t.a.z >= NEAR_CLIP_CM && t.b.z >= NEAR_CLIP_CM && t.c.z >= NEAR_CLIP_CM) {
+        if (entry & 1) return false;
+    } else if (!clip_near_triangle_v5(t.a,t.b,t.c,entry & 1)) return false;
+    if (!(snap_v5(t.a) && snap_v5(t.b) && snap_v5(t.c))) {
+        atomicExch(opt.guard_error, 1u);
+        return false;
+    }
+    t.area = edge_v5(t.a.q,t.b.q,t.c.q);
+    int cull = opt.cull ? opt.cull[tid] : opt.cull_default;
+    if (!t.area || (cull == 1 && t.area < 0) || (cull == 2 && t.area > 0)) return false;
+    if (t.area < 0) {
+        VertexV5 tmp = t.b; t.b = t.c; t.c = tmp;
+        t.area = -t.area;
+    }
+    return true;
+}
+
+
+struct MacroTriDescV5 { int cam, entry, tx0, ty0, tx1, ty1; };
+static_assert(sizeof(MacroTriDescV5) == 24);
+
+struct BinV5 {
+    const int* tris;
+    const SpatialRTProjVert* pv;
+    int* counts;
+    void* lists;
+    int V, T, W, H, nx, tiles, cap;
+    bool u16;
+};
+
+struct BoundsV5 { int x0, y0, x1, y1; };
+
+V5_INLINE BoundsV5 bounds_v5(const TriV5& t, const BinV5& bin) {
+    int2 a = t.a.q, b = t.b.q, c = t.c.q;
+    return {
+        max(0, (min(a.x,min(b.x,c.x)) + 127) >> 8),
+        max(0, (min(a.y,min(b.y,c.y)) + 127) >> 8),
+        min(bin.W-1, (max(a.x,max(b.x,c.x)) - 128) >> 8),
+        min(bin.H-1, (max(a.y,max(b.y,c.y)) - 128) >> 8)
+    };
+}
+
+V5_INLINE bool edge_max_v5(int2 a, int2 b, int2 lo, int2 hi, int fill) {
+    int dx = b.x-a.x, dy = b.y-a.y;
+    int2 p = make_int2(dy < 0 ? hi.x : lo.x, dx > 0 ? hi.y : lo.y);
+    return edge_v5(a,b,p) >= bias_v5(dx,dy,fill);
+}
+
+template<class TileIdxT>
+V5_INLINE void admit_v5(const BinV5& bin, int cam, int entry, const TriV5& t,
+                        BoundsV5 box, int tx, int ty, int fill) {
+    int2 lo = make_int2(max(tx*16,box.x0)*256+128, max(ty*16,box.y0)*256+128);
+    int2 hi = make_int2(min(tx*16+15,box.x1)*256+128, min(ty*16+15,box.y1)*256+128);
+    int2 a = t.a.q, b = t.b.q, c = t.c.q;
+    if (!edge_max_v5(a,b,lo,hi,fill) || !edge_max_v5(b,c,lo,hi,fill) ||
+        !edge_max_v5(c,a,lo,hi,fill)) return;
+    int tile = cam*bin.tiles + ty*bin.nx + tx;
+    int slot = atomicAdd(bin.counts + tile, 1);
+    if (slot < bin.cap) {
+        size_t i = size_t(tile)*bin.cap + slot;
+        static_cast<TileIdxT*>(bin.lists)[i] = TileIdxT(entry);
+    }
+}
+
+struct MacroQueueV5 {
+    MacroTriDescV5* queue;
+    unsigned* count;
+    unsigned capacity, threshold;
+};
+
+template<class TileIdxT, bool UseMacro>
+V5_INLINE void bin_piece_v5(const BinV5& bin, int cam, int entry, const TriV5& t,
+                            int fill, const MacroQueueV5& q) {
+    BoundsV5 b = bounds_v5(t,bin);
+    if (b.x0 > b.x1 || b.y0 > b.y1) return;
+    int x0 = b.x0>>4, y0 = b.y0>>4, x1 = b.x1>>4, y1 = b.y1>>4;
+    if (UseMacro && (x1-x0+1)*(y1-y0+1) > q.threshold) {
+        unsigned i = atomicAdd(q.count, 1u);
+        if (i < q.capacity) {
+            q.queue[i] = {cam,entry,x0,y0,x1,y1};
+            return;
+        }
+    }
+    for (int y = y0; y <= y1; ++y)
+        for (int x = x0; x <= x1; ++x)
+            admit_v5<TileIdxT>(bin,cam,entry,t,b,x,y,fill);
+}
+
+struct SnappedTriV5 { int2 a,b,c; };
+
+__device__ __noinline__ SnappedTriV5 bin_clipped_v5(const SpatialRTProjVert* pv, const int* tris,
+                                                    int entry, const RasterArgsV5& opt) {
+    TriV5 t;
+    if (!setup_tri_v5(t,pv,tris,entry,opt)) return {};
+    return {t.a.q,t.b.q,t.c.q};
+}
+
+template<class TileIdxT, bool UseMacro>
+__global__ __launch_bounds__(256,5) void k_bin_triangles_v5(
+    BinV5 bin, int total, const __grid_constant__ RasterArgsV5 opt, MacroQueueV5 q) {
+    unsigned idx = blockIdx.x*blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int cam = idx/unsigned(bin.T), tid = int(idx)-cam*bin.T;
+    const auto* pv = bin.pv + size_t(cam)*bin.V;
+    const int* f = bin.tris + tid*3;
+    TriV5 t;
+    t.a = vertex_v5(pv,f[0],nullptr,nullptr);
+    t.b = vertex_v5(pv,f[1],nullptr,nullptr);
+    t.c = vertex_v5(pv,f[2],nullptr,nullptr);
+    bool inside = t.a.z >= NEAR_CLIP_CM && t.b.z >= NEAR_CLIP_CM && t.c.z >= NEAR_CLIP_CM;
+    if (inside) {
+        if (!(isfinite(t.a.z) && isfinite(t.b.z) && isfinite(t.c.z) &&
+              snap_v5(t.a) && snap_v5(t.b) && snap_v5(t.c))) {
+            atomicExch(opt.guard_error,1u);
+            return;
+        }
+        int2 a=t.a.q, b=t.b.q, c=t.c.q;
+        int abx=b.x-a.x, aby=b.y-a.y, acx=c.x-a.x, acy=c.y-a.y;
+        // Two products of signed 15-bit magnitudes fit in a signed int.
+        int64_t area = (abs(abx)|abs(aby)|abs(acx)|abs(acy)) < 32768
+            ? int64_t(abx*acy-aby*acx) : edge_v5(a,b,c);
+        int cull = opt.cull ? opt.cull[tid] : opt.cull_default;
+        if (!area || (area < 0 ? cull == 1 : cull == 2)) return;
+        if (area < 0) { t.b.q=c; t.c.q=b; }
+    } else if (t.a.z < NEAR_CLIP_CM && t.b.z < NEAR_CLIP_CM && t.c.z < NEAR_CLIP_CM &&
+               isfinite(t.a.z) && isfinite(t.b.z) && isfinite(t.c.z)) return;
+    #pragma unroll 1
+    for (int piece=0; piece < (inside ? 1 : 2); ++piece) {
+        int entry=tid*2+piece;
+        if (!inside) {
+            SnappedTriV5 tri = bin_clipped_v5(pv,bin.tris,entry,opt);
+            if (tri.a.x == tri.b.x && tri.a.y == tri.b.y) continue;
+            t.a.q=tri.a; t.b.q=tri.b; t.c.q=tri.c;
+        }
+        bin_piece_v5<TileIdxT,UseMacro>(bin,cam,entry,t,opt.fill,q);
+    }
+}
+
+template<class TileIdxT>
+__global__ void k_bin_macro_triangles_v5(BinV5 bin, RasterArgsV5 opt, MacroQueueV5 q) {
+    unsigned jobs = min(*q.count, q.capacity);
+    if (!jobs) return;
+    unsigned stripes = max(1u,gridDim.x/jobs);
+    for (unsigned task = blockIdx.x; task < jobs*stripes; task += gridDim.x) {
+        unsigned j = task/stripes, stripe = task-j*stripes;
+        MacroTriDescV5 m = q.queue[j];
+        TriV5 t;
+        if (!setup_tri_v5(t,bin.pv+size_t(m.cam)*bin.V,bin.tris,m.entry,opt)) continue;
+        BoundsV5 b = bounds_v5(t,bin);
+        unsigned w = m.tx1-m.tx0+1, n = w*(m.ty1-m.ty0+1);
+        for (unsigned i = stripe*blockDim.x+threadIdx.x; i < n; i += stripes*blockDim.x)
+            admit_v5<TileIdxT>(bin,m.cam,m.entry,t,b,m.tx0+i%w,m.ty0+i/w,opt.fill);
+    }
+}
+
+// Each producer lane writes a column. All pixel lanes subsequently broadcast it.
+struct SharedV5 {
+    int edge[9][32];
+    float plane[3][32];
+    unsigned entry[32];
+    unsigned rows[8];
+};
+
+struct EdgeV5 { int64_t q; int x,y; };
+
+V5_INLINE EdgeV5 local_edge_v5(int2 a, int2 b, int2 p, int fill) {
+    int dx = b.x-a.x, dy = b.y-a.y;
+    int64_t q = (edge_v5(a,b,p)-bias_v5(dx,dy,fill)) >> 8;
+    // Constant-positive edges need no wide record, even on very large quads.
+    if (q + 15LL*(int64_t(min(0,-dy))+min(0,dx)) >= 0) return {0,0,0};
+    return {q,-dy,dx};
+}
+
+V5_INLINE bool wide_v5(EdgeV5 e) {
+    return (e.q < 0 ? -e.q : e.q) + 15LL*(int64_t(abs(e.x))+abs(e.y)) > INT_MAX;
+}
+
+V5_INLINE bool inside64_v5(EdgeV5 e, int x, int y) {
+    return e.q + int64_t(e.x)*x + int64_t(e.y)*y >= 0;
+}
+
+// No intermediate narrowing in the rare wide case. One word covers two rows.
+__device__ __noinline__ void mask_v5(int (*edges)[32], int lane, EdgeV5 a, EdgeV5 b, EdgeV5 c) {
+    for (int row = 0; row < 16; row += 2) {
+        unsigned bits = 0;
+        #pragma unroll 1
+        for (int i = 0; i < 32; ++i) {
+            int x = i & 15, y = row + (i >> 4);
+            if (inside64_v5(a,x,y) && inside64_v5(b,x,y) && inside64_v5(c,x,y)) bits |= 1u << i;
+        }
+        edges[row/2][lane] = int(bits);
+    }
+}
+
+V5_INLINE float3 bary_v5(const TriV5& t, int2 p) {
+    float inv = __fdiv_rn(1.f,float(t.area));
+    return make_float3(float(edge_v5(t.b.q,t.c.q,p))*inv,
+                       float(edge_v5(t.c.q,t.a.q,p))*inv,
+                       float(edge_v5(t.a.q,t.b.q,p))*inv);
+}
+
+V5_INLINE float3 weight_v5(float3 w, const TriV5& t) {
+    return make_float3(w.x*t.a.iz, w.y*t.b.iz, w.z*t.c.iz);
+}
+
+V5_INLINE float3 blend_v5(float3 w, float3 a, float3 b, float3 c) {
+    return f3_add(f3_mul(a,w.x), f3_add(f3_mul(b,w.y), f3_mul(c,w.z)));
+}
+
+// Unbiased barycentric plane for the vertex opposite the edge a->b.
+V5_INLINE float3 basis_v5(int2 a, int2 b, int2 p, float inv) {
+    return make_float3(float(edge_v5(a,b,p))*inv, float(a.y-b.y)*(256.f*inv), float(b.x-a.x)*(256.f*inv));
+}
+
+V5_INLINE void store_plane_v5(float (*s)[32], int i, float3 p) {
+    s[0][i] = p.x; s[1][i] = p.y; s[2][i] = p.z;
+}
+
+V5_INLINE float eval_plane_v5(const float (*s)[32], int i, float x, float y) {
+    return fmaf(s[2][i],y,fmaf(s[1][i],x,s[0][i]));
+}
+
+// Store depth only. RGB, UV and material attributes are read for the winner.
+V5_INLINE unsigned store_record_v5(SharedV5& s, int i, int entry, const TriV5& t, int2 p, int fill) {
+    int2 a = t.a.q, b = t.b.q, c = t.c.q;
+    EdgeV5 ab = local_edge_v5(a,b,p,fill);
+    EdgeV5 bc = local_edge_v5(b,c,p,fill);
+    EdgeV5 ca = local_edge_v5(c,a,p,fill);
+    // Use an all-ones mask to skip edge arithmetic on fully covered tiles.
+    bool full = !(ab.x | ab.y | bc.x | bc.y | ca.x | ca.y);
+    if (full) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) s.edge[j][i] = -1;
+        s.entry[i] = unsigned(entry) | 0x80000000u;
+    } else if (wide_v5(ab) || wide_v5(bc) || wide_v5(ca)) {
+        mask_v5(s.edge,i,ab,bc,ca);
+        s.entry[i] = unsigned(entry) | 0x80000000u;
+    } else {
+        s.edge[0][i] = int(ab.q); s.edge[1][i] = ab.x; s.edge[2][i] = ab.y;
+        s.edge[3][i] = int(bc.q); s.edge[4][i] = bc.x; s.edge[5][i] = bc.y;
+        s.edge[6][i] = int(ca.q); s.edge[7][i] = ca.x; s.edge[8][i] = ca.y;
+        s.entry[i] = entry;
+    }
+
+    // Difference form keeps constant depth exactly constant (including across fans).
+    float inv = __fdiv_rn(1.f,float(t.area));
+    float3 wb = basis_v5(c,a,p,inv), wc = basis_v5(a,b,p,inv);
+    float3 iz = f3_add(f3_mul(wb,t.b.iz-t.a.iz),f3_mul(wc,t.c.iz-t.a.iz));
+    iz.x += t.a.iz;
+    store_plane_v5(s.plane,i,iz);
+    // Bits 0..7 select two-row warps intersecting the snapped AABB.
+    // Bits 8 and 9 indicate constant depth and constant depth with full coverage.
+    int lo = max(0,(min(a.y,min(b.y,c.y))-p.y+255)>>9);
+    int hi = min(7,(max(a.y,max(b.y,c.y))-p.y)>>9);
+    if (hi < lo) return 0;
+    unsigned rows = (256u-(1u<<lo)) & ((2u<<hi)-1);
+    if (t.a.iz == t.b.iz && t.a.iz == t.c.iz)
+        rows |= full ? 0x300u : 0x100u;
+    return rows;
+}
+
+__device__ __noinline__ unsigned fallback_record_v5(
+    SharedV5& s, int i, int entry, const SpatialRTProjVert* pv, const int* tris,
+    int2 p, const RasterArgsV5& opt) {
+    TriV5 t;
+    if (!setup_tri_v5(t,pv,tris,entry,opt)) return 0;
+    return store_record_v5(s,i,entry,t,p,opt.fill);
+}
+
+V5_INLINE unsigned load_record_v5(SharedV5& s, int i, int entry, const SpatialRTProjVert* pv,
+                                 const int* tris, int2 p, const RasterArgsV5& opt) {
+    TriV5 t;
+    const int* f = tris + (entry>>1)*3;
+    t.a = vertex_v5(pv,f[0],nullptr,nullptr);
+    t.b = vertex_v5(pv,f[1],nullptr,nullptr);
+    t.c = vertex_v5(pv,f[2],nullptr,nullptr);
+    if (t.a.z < NEAR_CLIP_CM || t.b.z < NEAR_CLIP_CM || t.c.z < NEAR_CLIP_CM)
+        return fallback_record_v5(s,i,entry,pv,tris,p,opt);
+    // Binning already validated coordinates, winding and nonzero area.
+    snap_v5(t.a); snap_v5(t.b); snap_v5(t.c);
+    t.area = edge_v5(t.a.q,t.b.q,t.c.q);
+    if (t.area < 0) {
+        VertexV5 tmp=t.b; t.b=t.c; t.c=tmp;
+        t.area = -t.area;
+    }
+    return store_record_v5(s,i,entry,t,p,opt.fill);
+}
+
+V5_INLINE int test_edge_v5(const int (*e)[32], int i, int x, int y) {
+    return e[0][i] + e[1][i]*x + e[2][i]*y;
+}
+
+struct MaterialV5 {
+    const float* col;
+    const int* link;
+    const float* mat;
+    const float* light;
+    float exposure;
+    int L;
+};
+
+V5_INLINE float3 shade_lit_v5(float3 tint, float rough, float3 attr, float4 texel,
+    const int* tris, int tid, int px, int py, const SpatialRTCam& cam, const MaterialV5& m, bool ggx) {
+    if (m.mat) {
+        int lid = m.link[tris[3*tid]];
+        material_v5(tint,rough,m.mat + (size_t(cam.world_idx)*m.L+lid)*4);
+    }
+    float3 base = make_float3(texel.x*tint.x,texel.y*tint.y,texel.z*tint.z);
+    float rx = (px+0.5f-cam.cx)/cam.focal, ry = (cam.cy-py-0.5f)/cam.focal;
+    float3 view = make_float3(-cam.fwd[0]-rx*cam.right[0]-ry*cam.up[0],
+                              -cam.fwd[1]-rx*cam.right[1]-ry*cam.up[1],
+                              -cam.fwd[2]-rx*cam.right[2]-ry*cam.up[2]);
+    const float* wl = m.light ? m.light + size_t(cam.world_idx)*4 : nullptr;
+    return lighting_v5(base,rough,f3_norm(attr),f3_norm(view),m.exposure,wl,ggx);
+}
+
+// Carry a barycentric basis through the rare clip fan, rather than keeping
+// all three vertices' color, roughness, tint and UV live during clipping.
+__device__ __noinline__ float3 clipped_weights_v5(const SpatialRTProjVert* pv,
+                                                  int3 ids, int piece, int2 p) {
+    TriV5 t;
+    t.a = vertex_v5(pv,ids.x,nullptr,nullptr);
+    t.b = vertex_v5(pv,ids.y,nullptr,nullptr);
+    t.c = vertex_v5(pv,ids.z,nullptr,nullptr);
+    t.a.attr=make_float3(1,0,0);
+    t.b.attr=make_float3(0,1,0);
+    t.c.attr=make_float3(0,0,1);
+    if (!clip_near_triangle_v5(t.a,t.b,t.c,piece)) return make_float3(0,0,0);
+    snap_v5(t.a); snap_v5(t.b); snap_v5(t.c);
+    t.area = edge_v5(t.a.q,t.b.q,t.c.q);
+    float3 w = weight_v5(bary_v5(t,p),t);
+    w = f3_mul(w,__fdiv_rn(1.f,w.x+w.y+w.z));
+    return blend_v5(w,t.a.attr,t.b.attr,t.c.attr);
+}
+
+// Snapped 24.8 perspective barycentrics matching NVIDIA OpenGL 4.5 hardware TMU UV interpolation.
+V5_INLINE float3 snapped_weights_v5(const SpatialRTProjVert* pv, int3 ids, int piece, int2 p) {
+    TriV5 t;
+    t.a = vertex_v5(pv,ids.x,nullptr,nullptr);
+    t.b = vertex_v5(pv,ids.y,nullptr,nullptr);
+    t.c = vertex_v5(pv,ids.z,nullptr,nullptr);
+    if (t.a.z < NEAR_CLIP_CM || t.b.z < NEAR_CLIP_CM || t.c.z < NEAR_CLIP_CM)
+        return clipped_weights_v5(pv,ids,piece,p);
+    snap_v5(t.a); snap_v5(t.b); snap_v5(t.c);
+    t.area = edge_v5(t.a.q,t.b.q,t.c.q);
+    float3 w = weight_v5(bary_v5(t,p),t);
+    return f3_mul(w,__fdiv_rn(1.f,w.x+w.y+w.z));
+}
+
+// Exact homogeneous ray-triangle barycentrics in screen-ray space for untextured vertex attributes:
+// solves w_a*(x_a - px*z_a) + ... = 0, w_a*(y_a - py*z_a) + ... = 0, w_a+w_b+w_c = 1
+// directly on the original unclipped vertices (exact ray-reference parity, zero snap drift).
+V5_INLINE float3 ray_weights_v5(const SpatialRTProjVert* pv, int3 ids, float px, float py) {
+    SpatialRTProjVert a = pv[ids.x], b = pv[ids.y], c = pv[ids.z];
+    float ax = fmaf(-px, a.z_cm, a.sx), ay = fmaf(-py, a.z_cm, a.sy);
+    float bx = fmaf(-px, b.z_cm, b.sx), by = fmaf(-py, b.z_cm, b.sy);
+    float cx = fmaf(-px, c.z_cm, c.sx), cy = fmaf(-py, c.z_cm, c.sy);
+    float3 w = make_float3(
+        fmaf(bx, cy, -by * cx),
+        fmaf(cx, ay, -cy * ax),
+        fmaf(ax, by, -ay * bx)
+    );
+    float sum = w.x + w.y + w.z;
+    return fabsf(sum) > 0.f ? f3_mul(w, __fdiv_rn(1.f, sum)) : make_float3(1.f, 0.f, 0.f);
+}
+
+__device__ __noinline__ float4 textured_winner_v5(
+    const SpatialRTProjVert* pv, const int* tris, int3 ids, int tid, float3 w, int px, int py,
+    const SpatialRTCam& cam, const MaterialV5& m, const RasterArgsV5& opt) {
+    const float* uv = opt.uv;
+    VertexV5 a = vertex_v5(pv,ids.x,uv,m.col);
+    VertexV5 b = vertex_v5(pv,ids.y,uv,m.col);
+    VertexV5 c = vertex_v5(pv,ids.z,uv,m.col);
+    float3 color = blend_v5(w,a.attr,b.attr,c.attr);
+    int layer = opt.layer[tid];
+    if (layer >= 0 && a.rough >= -1.5f) {
+        float u = f3_dot(w,make_float3(a.uv.x,b.uv.x,c.uv.x));
+        float v = f3_dot(w,make_float3(a.uv.y,b.uv.y,c.uv.y));
+        float4 tap = tex2DLayered<float4>(a.rough < 0 ? opt.raw_tex : opt.srgb_tex,u,v,layer);
+        if (a.rough < 0) {
+            color = make_float3(color.x*tap.x,color.y*tap.y,color.z*tap.z);
+        } else {
+            float rough = f3_dot(w,make_float3(a.rough,b.rough,c.rough));
+            float3 tint = blend_v5(w,a.tint,b.tint,c.tint);
+            color = shade_lit_v5(tint,rough,color,tap,tris,tid,px,py,cam,m,opt.shade);
+        }
+    }
+    return make_float4(color.x,color.y,color.z,a.rough);
+}
+
+template<bool Mesh>
+V5_INLINE float4 resolve_v5(const SpatialRTProjVert* pv, const int* tris, int entry, int px, int py,
+                           const SpatialRTCam& cam, const MaterialV5& m, const RasterArgsV5& opt) {
+    int tid = entry >> 1;
+    const int* f = tris + tid*3;
+    int3 ids = make_int3(f[0],f[1],f[2]);
+    if constexpr (Mesh) {
+        float3 w = snapped_weights_v5(pv,ids,entry&1,make_int2(px*256+128,py*256+128));
+        return textured_winner_v5(pv,tris,ids,tid,w,px,py,cam,m,opt);
+    }
+    float3 w = ray_weights_v5(pv,ids,float(px)+0.5f,float(py)+0.5f);
+    VertexV5 a = vertex_v5(pv,ids.x,nullptr,nullptr);
+    VertexV5 b = vertex_v5(pv,ids.y,nullptr,nullptr);
+    VertexV5 c = vertex_v5(pv,ids.z,nullptr,nullptr);
+    float3 color = blend_v5(w,a.attr,b.attr,c.attr);
+    return make_float4(color.x,color.y,color.z,a.rough);
+}
+
+template<bool Mesh, class TileIdxT>
+V5_INLINE bool raster_tile_v5(SharedV5& s, const SpatialRTProjVert* pv, const int* tris,
+                              const TileIdxT* lists, bool u16, size_t flat, int count, int cap, int T,
+                              int px, int py, bool valid, const SpatialRTCam& cam, const MaterialV5& material,
+                              const RasterArgsV5& opt, float& z, float& r, float& g, float& b, float& mat) {
+    int x = threadIdx.x, y = threadIdx.y, lane = y*16+x;
+    int2 p = make_int2((px-x)*256+128,(py-y)*256+128);
+    bool overflow = count > cap;
+    int n = overflow ? T*2 : count;
+    float best = z > 0.f && isfinite(z) ? __fdiv_rn(1.f,z) : 0.f;
+    int winner = -1;
+    for (int base = 0; base < n; base += 32) {
+        int chunk = min(32,n-base);
+        if (lane < 32) {
+            unsigned rows = 0;
+            if (lane < chunk) {
+                if (overflow) rows = fallback_record_v5(s,lane,base+lane,pv,tris,p,opt);
+                else {
+                    size_t off = flat*cap+base+lane;
+                    int entry;
+                    if constexpr (std::is_void<TileIdxT>::value)
+                        entry = u16 ? static_cast<const uint16_t*>(lists)[off] : static_cast<const int*>(lists)[off];
+                    else entry = lists[off];
+                    rows = load_record_v5(s,lane,entry,pv,tris,p,opt);
+                }
+            }
+            // A flat full-tile primitive hides every strictly farther flat
+            // primitive in this chunk. Keep depth ties for entry-ID resolution.
+            if (__any_sync(0xffffffffu,rows & 0x200u)) {
+                float iz = rows ? s.plane[0][lane] : 0.f;
+                unsigned front = __reduce_max_sync(0xffffffffu, (rows & 0x200u) ? __float_as_uint(iz) : 0u);
+                if ((rows & 0x100u) && iz < __uint_as_float(front)) rows = 0;
+            }
+            #pragma unroll
+            for (int j=0; j<8; ++j) {
+                unsigned mask = __ballot_sync(0xffffffffu,rows & (1u<<j));
+                if (lane == j) s.rows[j] = mask;
+            }
+        }
+        __syncthreads();
+        if (valid) {
+            for (unsigned mask = s.rows[y/2]; mask; mask &= mask-1) {
+                int i = __ffs(mask)-1;
+                unsigned tag = s.entry[i];
+                int entry = int(tag & 0x7fffffffu);
+                if (tag >> 31) {
+                    if (!((unsigned(s.edge[y/2][i]) >> (lane & 31)) & 1u)) continue;
+                } else if ((test_edge_v5(s.edge,i,x,y) | test_edge_v5(s.edge+3,i,x,y) |
+                            test_edge_v5(s.edge+6,i,x,y)) < 0) continue;
+                float iz = eval_plane_v5(s.plane,i,x,y);
+                if (isfinite(iz) && iz > 0 && (iz > best || (iz == best && entry < winner))) {
+                    best = iz;
+                    winner = entry;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (winner < 0) return false;
+    z = __fdiv_rn(1.f,best);
+    float4 color = resolve_v5<Mesh>(pv,tris,winner,px,py,cam,material,opt);
+    mat = color.w;
+    r = color.x; g = color.y; b = color.z;
+    return true;
+}
+
+__device__ __noinline__ float3 tabletop_v5(float3 hit_w, int world_i, int L,
+                                         const float* poses, const float* world_table_dr) {
+    float ao = 1.0f;
+    if (L >= 2) {
+        const float* env_tf = poses + size_t(world_i) * L * 7;
+        int l_max = (L > 2) ? (L - 1) : L;
+        for (int lid = 1; lid < l_max; ++lid) {
+            const float* ctf = env_tf + lid * 7;
+            float dz_above = ctf[2] - hit_w.z;
+            if (dz_above > 0.35f && dz_above < 16.0f) {
+                float dx_o = hit_w.x - (ctf[0] + 0.18f * dz_above);
+                float dy_o = hit_w.y - (ctf[1] + 0.12f * dz_above);
+                float d2_o = (dx_o * dx_o + dy_o * dy_o) * (1.0f / 30.0f);
+                if (d2_o < 3.0f) {
+                    float h_w = expf(-dz_above * 0.13f);
+                    ao *= (1.0f - 0.17f * h_w * expf(-d2_o));
+                }
+            }
+        }
+        ao = fmaxf(ao, 0.68f);
+    }
+    float vign = 1.03f - 0.0005f * sqrtf((hit_w.x - 50.0f) * (hit_w.x - 50.0f) + hit_w.y * hit_w.y);
+    vign = fminf(fmaxf(vign, 0.88f), 1.04f);
+    float3 oak_c = (world_table_dr != nullptr)
+        ? eval_dr_tabletop_srgb(hit_w.x, hit_w.y, ao * vign, world_table_dr + size_t(world_i) * 8)
+        : eval_natural_oak_wood_srgb(hit_w.x, hit_w.y, ao * vign);
+    return oak_c;
+}
+
+struct ProbeHitV5 {
+    float3 rgb;
+    float t, err, weight;
+    int id;
+};
+
+template<bool Layered>
+V5_INLINE float radial_v5(const __half* half_rad, const float* rad, size_t i) {
+    if constexpr (Layered) return __half2float(__ldg(half_rad+i))*100.f;
+    else return __ldg(rad+i);
+}
+
+// Same face tie order and clamp as dir_to_cubemap_uv. Share the reciprocal
+// and avoid divergent paths for rays crossing a face boundary.
+V5_INLINE void probe_uv_v5(float3 d, int S, int& face, float& fx, float& fy) {
+    float ax=fabsf(d.x), ay=fabsf(d.y), az=fabsf(d.z);
+    float major=fmaxf(ax,fmaxf(ay,az));
+    bool x=ax==major, y=ay==major;
+    float inv=1.f/fmaxf(major,1e-6f);
+    face=x ? int(d.x<0) : y ? 2+int(d.y<0) : 4+int(d.z<0);
+    float rx=x ? (d.x<0 ? -d.y : d.y) : y ? (d.y<0 ? d.x : -d.x) : d.y;
+    float ry=(x || y) ? d.z : d.z<0 ? d.x : -d.x;
+    float hs=0.5f*S, hi=fmaxf(0.f,float(S-1)-1e-4f);
+    fx=fminf(fmaxf(hs*(1.f+rx*inv)-0.5f,0.f),hi);
+    fy=fminf(fmaxf(hs*(1.f-ry*inv)-0.5f,0.f),hi);
+}
+
+V5_INLINE size_t seed_offset_v5(float3 d, int S) {
+    int face; float fx,fy;
+    probe_uv_v5(d,S,face,fx,fy);
+    return (size_t(face)*S+int(fy+0.5f))*S+int(fx+0.5f);
+}
+
+struct DepthTapsV5 {
+    float a,b,c,e;
+    V5_INLINE bool edge() const {
+        return fmaxf(fmaxf(a,b),fmaxf(c,e))-fminf(fminf(a,b),fminf(c,e)) > 85.f;
+    }
+    V5_INLINE float sample(float wx, float wy, bool jump) const {
+        float nn = wy < .5f ? (wx < .5f ? a : b) : (wx < .5f ? c : e);
+        return jump ? nn : (1-wx)*(1-wy)*a+wx*(1-wy)*b+(1-wx)*wy*c+wx*wy*e;
+    }
+};
+
+template<bool Layered>
+V5_INLINE DepthTapsV5 taps_v5(const __half* h, const float* f, size_t i, int dx, int dy) {
+    return {radial_v5<Layered>(h,f,i),radial_v5<Layered>(h,f,i+dx),
+            radial_v5<Layered>(h,f,i+dy),radial_v5<Layered>(h,f,i+dy+dx)};
+}
+
+template<bool Layered>
+V5_INLINE ProbeHitV5 trace_probe_v5(const __half* half_rad, const float* rad, const uint8_t* rgb,
+                                   cudaTextureObject_t tex, int id, int S, float3 delta, float3 d,
+                                   float seed, float weight) {
+    float t = fmaxf(1.5f,seed);
+    float dot = f3_dot(delta,d);
+    DepthTapsV5 taps;
+    size_t last;
+    #pragma unroll
+    for (int it = 0; it < 5; ++it) {
+        float3 v = f3_add(delta,f3_mul(d,t));
+        float r;
+        if (it < 2) {
+            r = radial_v5<Layered>(half_rad,rad,seed_offset_v5(v,S));
+        } else {
+            int face; float fx,fy;
+            probe_uv_v5(v,S,face,fx,fy);
+            int x=int(fx), y=int(fy);
+            last=(size_t(face)*S+y)*S+x;
+            taps=taps_v5<Layered>(half_rad,rad,last,x+1<S,y+1<S ? S : 0);
+            r=taps.sample(fx-x,fy-y,taps.edge());
+        }
+        t = fmaxf(1.5f,fmaf(r*(dot+t),rsqrtf(fmaxf(f3_dot(v,v),1e-12f)),-dot));
+    }
+
+    // Reuse the last four taps for both the final residual and RGB gating.
+    // An unconverged ray entering a different cell needs that cell's depth.
+    float3 v = f3_add(delta,f3_mul(d,t));
+    float radius = sqrtf(fmaxf(f3_dot(v,v),1.f));
+    int face; float fx,fy;
+    probe_uv_v5(v,S,face,fx,fy);
+    int x = int(fx), y = int(fy);
+    size_t i = (size_t(face)*S+y)*S+x;
+    int dx = x+1 < S, dy = y+1 < S ? S : 0;
+    if (i != last) taps=taps_v5<Layered>(half_rad,rad,i,dx,dy);
+    bool jump = taps.edge();
+    float r = taps.sample(fx-x,fy-y,jump);
+    if (jump) {
+        fx = floorf(fx+0.5f);
+        fy = floorf(fy+0.5f);
+    }
+    float wx = fx-x, wy = fy-y;
+    float3 color;
+    if (Layered || tex) {
+        float4 tap = Layered ? tex2DLayered<float4>(tex,fx+0.5f,fy+0.5f,id*6+face)
+                             : tex2D<float4>(tex,face*S+fx+0.5f,id*S+fy+0.5f);
+        color = make_float3(tap.x,tap.y,tap.z);
+    } else {
+        const uint8_t* p = rgb + i*3;
+        float channels[3];
+        #pragma unroll
+        for (int k = 0; k < 3; ++k)
+            channels[k] = ((1-wy)*((1-wx)*p[k]+wx*p[dx*3+k]) +
+                           wy*((1-wx)*p[dy*3+k]+wx*p[(dx+dy)*3+k]))*(1.f/255.f);
+        color = make_float3(channels[0],channels[1],channels[2]);
+    }
+    float err = fabsf(radius-r)/fmaxf(fminf(radius,r),40.f);
+    if (!(t > 0 && isfinite(t) && isfinite(err) && r > 0)) err = CUDART_INF_F;
+    return {color,t,err,weight/(1.f+42.f*err*err),id};
+}
+
+V5_INLINE bool better_probe_v5(ProbeHitV5 a, ProbeHitV5 b) {
+    return a.err < b.err || (a.err == b.err && (a.t < b.t || (a.t == b.t && a.id < b.id)));
+}
+
+V5_INLINE float nearest_v5(ProbeHitV5 h) {
+    return h.err < 0.015f ? h.t : CUDART_INF_F;
+}
+
+V5_INLINE void accumulate_v5(ProbeHitV5 h, float limit, ProbeHitV5& best, float3& sum, float& w) {
+    if (h.err < 0.015f && h.t <= limit) {
+        if (better_probe_v5(h,best)) best = h;
+        sum = f3_add(sum,f3_mul(h.rgb,h.weight));
+        w += h.weight;
+    }
+}
+
+V5_INLINE ProbeHitV5 select_probe_v5(ProbeHitV5 a, ProbeHitV5 b, ProbeHitV5 c, bool cluster) {
+    float t0 = fminf(nearest_v5(a),fminf(nearest_v5(b),nearest_v5(c)));
+    if (!isfinite(t0)) {
+        if (better_probe_v5(b,a)) a = b;
+        if (better_probe_v5(c,a)) a = c;
+        if (!isfinite(a.err)) { a.t = CUDART_INF_F; a.rgb = make_float3(0,0,0); }
+        return a;
+    }
+    float limit = cluster ? t0 + fmaxf(8.f,0.015f*t0) : t0;
+    ProbeHitV5 best{};
+    best.err = CUDART_INF_F;
+    float3 sum = make_float3(0,0,0);
+    float w = 0;
+    accumulate_v5(a,limit,best,sum,w);
+    accumulate_v5(b,limit,best,sum,w);
+    accumulate_v5(c,limit,best,sum,w);
+    if (cluster && w > 0) best.rgb = f3_mul(sum,1.f/w);
+    return best;
+}
+
+
+template<bool HAS_DYNAMIC, bool USE_TEX, bool Mesh, bool has_tabletop>
+__global__ __launch_bounds__(256, 3) void k_raster_lightfield_tiles_v5(
+    const float* __restrict__ probes_pos_cm,
+    const uint8_t* __restrict__ probes_rgb,
+    const float* __restrict__ probes_rad_cm,
+    const __half* __restrict__ probes_rad_f16,
+    cudaTextureObject_t probe_rgb_tex_layered,
+    cudaTextureObject_t legacy_rgb_texture,
+    const SpatialRTCam* __restrict__ cams,
+    const float* __restrict__ poses,
+    const int* __restrict__ tris,
+    const SpatialRTProjVert* __restrict__ pv_all,
+    const int* __restrict__ tile_counts,
+    const void* __restrict__ tile_lists,
+    const float* __restrict__ world_table_dr,
+    uint8_t* __restrict__ out_rgb_u8,
+    __half* __restrict__ out_rgbd_f16,
+    int P,
+    int S,
+    int N_cams,
+    int V,
+    int L,
+    int W,
+    int H,
+    int tiles_x,
+    int tiles_y,
+    int max_tile_tris,
+    float max_depth_m,
+    int shadow_mode,
+    int mode,
+    int tiles_per_group,
+    int num_groups, int T, bool u16,
+    const __grid_constant__ MaterialV5 material, const __grid_constant__ RasterArgsV5 opt
+) {
+    __shared__ SharedV5 s_tris;
+    __shared__ SpatialRTCam s_cam;
+    __shared__ float s_inv_focal;
+    __shared__ int s_pidx[3];
+    __shared__ float s_pw[3];
+    __shared__ float3 s_ppos[3];
+    __shared__ const __half* s_prad_f16[USE_TEX ? 3 : 1];
+    __shared__ const float* s_prad[USE_TEX ? 1 : 3];
+    __shared__ const uint8_t* s_prgb[USE_TEX ? 1 : 3];
+    __shared__ int s_kcount;
+    __shared__ bool s_p0_los;
+
+    int flat_blk = int(blockIdx.x);
+    int cam_i = flat_blk / num_groups;
+    int grp_i = flat_blk - cam_i * num_groups;
+    if (cam_i >= N_cams) return;
+
+    int lin_tid = threadIdx.y * SPATIALRT_TILE_SZ + threadIdx.x;
+
+    if (lin_tid < 32) {
+        const SpatialRTCam& cam = cams[cam_i];
+        int k_use = min(P,3);
+        if (lin_tid == 0) {
+            s_cam = cam;
+            s_inv_focal = 1.f / cam.focal;
+            s_kcount = k_use;
+        }
+        // Each lane keeps its own ordered top three. Merge heads in score,
+        // then probe-index order, preserving the serial LOS selection on ties.
+        float3 eye = make_float3(cam.eye[0],cam.eye[1],cam.eye[2]);
+        float scores[3] = {CUDART_INF_F,CUDART_INF_F,CUDART_INF_F};
+        int ids[3] = {INT_MAX,INT_MAX,INT_MAX};
+        for (int pi=lin_tid; pi<P; pi+=32) {
+            const float* p = probes_pos_cm + 3*pi;
+            float3 delta = f3_sub(eye,make_float3(p[0],p[1],p[2]));
+            float d2 = f3_dot(delta,delta);
+            if (d2 >= scores[2]) continue;
+            float score = d2;
+            if (P > 1 && d2 > 64.f) {
+                float wall = USE_TEX ? sample_probe_depth_nn_f16(probes_rad_f16,pi,S,delta)
+                                     : sample_probe_depth_nn(probes_rad_cm,pi,S,delta);
+                if (sqrtf(d2) > wall + 12.f) score += 1.e9f;
+            }
+            int id = pi;
+            #pragma unroll
+            for (int j=0; j<3; ++j) {
+                if (score < scores[j] || (score == scores[j] && id < ids[j])) {
+                    int prev = ids[j]; ids[j] = id; id = prev;
+                    float cost = scores[j]; scores[j] = score; score = cost;
+                }
+            }
+        }
+        float wsum = 0.f;
+        for (int k=0; k<k_use; ++k) {
+            unsigned cost = __reduce_min_sync(0xffffffffu,__float_as_uint(scores[0]));
+            int pid = __reduce_min_sync(0xffffffffu,__float_as_uint(scores[0]) == cost ? ids[0] : INT_MAX);
+            if (ids[0] == pid) {
+                scores[0]=scores[1]; scores[1]=scores[2];
+                ids[0]=ids[1]; ids[1]=ids[2];
+            }
+            if (lin_tid == 0) {
+                if (pid == INT_MAX) pid = 0;
+                const float* p = probes_pos_cm + 3*pid;
+                float3 pos = make_float3(p[0],p[1],p[2]);
+                float3 delta = f3_sub(eye,pos);
+                float d2 = f3_dot(delta,delta);
+                bool los = __uint_as_float(cost) < 1.e9f;
+                if (!k) s_p0_los = los;
+                s_pidx[k] = pid;
+                s_ppos[k] = pos;
+                if constexpr (USE_TEX) {
+                    s_prad_f16[k] = probes_rad_f16 + size_t(pid)*6*S*S;
+                } else {
+                    s_prad[k] = probes_rad_cm + size_t(pid)*6*S*S;
+                    s_prgb[k] = probes_rgb + size_t(pid)*6*S*S*3;
+                }
+                float w = 1.f/(6.f+.035f*d2);
+                if (!los && k) w *= 1.e-4f;
+                if (k==2) w *= .25f;
+                s_pw[k] = w;
+                wsum += w;
+            }
+        }
+        if (!lin_tid) {
+            float inv_w = 1.f/fmaxf(wsum,1.e-8f);
+            for (int k=0; k<k_use; ++k) s_pw[k] *= inv_w;
+        }
+    }
+    __syncthreads();
+
+    int num_tiles = tiles_x * tiles_y;
+    int group_end = min(unsigned(grp_i + 1) * tiles_per_group, unsigned(num_tiles));
+    const SpatialRTProjVert* pv = HAS_DYNAMIC ? (pv_all + size_t(cam_i) * V) : nullptr;
+
+    for (int tile_idx = grp_i * tiles_per_group; tile_idx < group_end; ++tile_idx) {
+        int tx = tile_idx % tiles_x;
+        int ty = tile_idx / tiles_x;
+        int px = tx * SPATIALRT_TILE_SZ + threadIdx.x;
+        int py = ty * SPATIALRT_TILE_SZ + threadIdx.y;
+        bool valid_px = (px < W && py < H);
+
+        float best_r = 0.0f, best_g = 0.0f, best_b = 0.0f;
+        float best_z = 1e9f;
+        float best_mat = 0.0f;
+
+        unsigned active = __ballot_sync(0xffffffffu,valid_px);
+        if (valid_px) {
+            float rx = (float(px) + 0.5f - s_cam.cx) * s_inv_focal;
+            float ry = (s_cam.cy - (float(py) + 0.5f)) * s_inv_focal;
+            float3 eye = make_float3(s_cam.eye[0], s_cam.eye[1], s_cam.eye[2]);
+            float3 fwd = make_float3(s_cam.fwd[0], s_cam.fwd[1], s_cam.fwd[2]);
+            float3 raw_ray = make_float3(
+                fwd.x + rx * s_cam.right[0] + ry * s_cam.up[0],
+                fwd.y + rx * s_cam.right[1] + ry * s_cam.up[1],
+                fwd.z + rx * s_cam.right[2] + ry * s_cam.up[2]
+            );
+            float inv_rlen = rsqrtf(fmaxf(f3_dot(raw_ray, raw_ray), 1e-12f));
+            float3 d = f3_mul(raw_ray, inv_rlen);
+            float cos_fwd = f3_dot(d, fwd);
+
+            size_t seed_i = seed_offset_v5(d,S);
+            float d_init0 = radial_v5<USE_TEX>(USE_TEX ? s_prad_f16[0] : nullptr,
+                                              USE_TEX ? nullptr : s_prad[0],seed_i);
+            float d_init1 = s_kcount > 1
+                ? radial_v5<USE_TEX>(USE_TEX ? s_prad_f16[1] : nullptr,USE_TEX ? nullptr : s_prad[1],seed_i)
+                : d_init0;
+            float t_min_seed = fminf(d_init0, d_init1);
+            ProbeHitV5 a{}, b{}, c{};
+            a.err = b.err = c.err = CUDART_INF_F;
+            #pragma unroll 1
+            for (int k = 0; k < s_kcount; ++k) {
+                int pid = s_pidx[k];
+                float seed = k == 0 ? t_min_seed : k == 1 ? d_init1 :
+                    radial_v5<USE_TEX>(USE_TEX ? s_prad_f16[k] : nullptr,USE_TEX ? nullptr : s_prad[k],seed_i);
+                // Nearest always traces every probe. Only skip a weak secondary
+                // in cluster mode if every active lane passes both guards.
+                if (opt.probe && k && s_p0_los && s_pw[k] < (k == 1 ? .005f : .08f)) {
+                    ProbeHitV5 best = better_probe_v5(b,a) ? b : a;
+                    float sep_cm = fmaxf(8.f,.015f*best.t);
+                    if (__all_sync(active,best.err < .006f && seed >= best.t-sep_cm)) continue;
+                }
+                ProbeHitV5 h = trace_probe_v5<USE_TEX>(
+                    USE_TEX ? s_prad_f16[k] : nullptr, USE_TEX ? nullptr : s_prad[k],
+                    USE_TEX ? nullptr : s_prgb[k], USE_TEX ? probe_rgb_tex_layered : legacy_rgb_texture,
+                    pid,S,f3_sub(eye,s_ppos[k]),d,seed,s_pw[k]);
+                if (!k) a = h;
+                else if (k == 1) b = h;
+                else c = h;
+            }
+            ProbeHitV5 hit = select_probe_v5(a,b,c,opt.probe);
+            float best_t_ray = hit.t;
+            best_z = best_t_ray * cos_fwd;
+            best_r = hit.rgb.x;
+            best_g = hit.rgb.y;
+            best_b = hit.rgb.z;
+
+            if (shadow_mode == 1 && best_z < 2200.0f && L >= 2) {
+                float3 w_pt = f3_add(eye, f3_mul(d, best_t_ray));
+                const float* env_tf = poses + size_t(s_cam.world_idx) * L * 7;
+                float sh_atten = 1.0f;
+                for (int lid = 1; lid < L; ++lid) {
+                    const float* ctf = env_tf + lid * 7;
+                    float dz_g = w_pt.z - ctf[2];
+                    if (dz_g > -18.0f && dz_g < 18.0f) {
+                        float3 rel_b = make_float3(w_pt.x - ctf[0], w_pt.y - ctf[1], 0.0f);
+                        float4 q_inv = make_float4(-ctf[3], -ctf[4], -ctf[5], ctf[6]);
+                        float3 loc_b = spatialrt_quat_rotate(q_inv, rel_b);
+                        float dx_b = fmaxf(fabsf(loc_b.x - 6.0f) - 19.0f, 0.0f) * (1.0f / 20.0f);
+                        float dy_b = fmaxf(fabsf(loc_b.y - 5.0f) - 91.0f, 0.0f) * (1.0f / 20.0f);
+                        float d2 = dx_b * dx_b + dy_b * dy_b;
+                        if (d2 < 2.2f) {
+                            sh_atten *= (1.0f - 0.36f * expf(-1.7f * d2));
+                        }
+                    }
+                }
+                best_r *= sh_atten;
+                best_g *= sh_atten;
+                best_b *= (sh_atten * 0.97f + 0.03f);
+            }
+        }
+
+        if (HAS_DYNAMIC) {
+            size_t flat_tile = size_t(cam_i) * num_tiles + tile_idx;
+            int count = tile_counts[flat_tile];
+            if (count)
+                raster_tile_v5<Mesh>(s_tris,pv,tris,tile_lists,u16,flat_tile,count,max_tile_tris,T,
+                               px,py,valid_px,s_cam,material,opt,best_z,best_r,best_g,best_b,best_mat);
+
+            if (has_tabletop && valid_px && best_mat < -1.5f && best_z < 1e7f) {
+                float rx_o = (float(px) + 0.5f - s_cam.cx) * s_inv_focal;
+                float ry_o = (s_cam.cy - (float(py) + 0.5f)) * s_inv_focal;
+                float3 hit_w = make_float3(
+                    s_cam.eye[0] + best_z * (s_cam.fwd[0] + rx_o * s_cam.right[0] + ry_o * s_cam.up[0]),
+                    s_cam.eye[1] + best_z * (s_cam.fwd[1] + rx_o * s_cam.right[1] + ry_o * s_cam.up[1]),
+                    s_cam.eye[2] + best_z * (s_cam.fwd[2] + rx_o * s_cam.right[2] + ry_o * s_cam.up[2])
+                );
+                float3 oak_c = tabletop_v5(hit_w,s_cam.world_idx,L,poses,world_table_dr);
+                best_r = oak_c.x;
+                best_g = oak_c.y;
+                best_b = oak_c.z;
+            }
+        }
+
+        if (valid_px) {
+            size_t out_px = (size_t(cam_i) * H + py) * W + px;
+            if (mode == 0) {
+                out_rgb_u8[out_px * 3 + 0] = uint8_t(fminf(fmaxf(best_r * 255.0f + 0.5f, 0.0f), 255.0f));
+                out_rgb_u8[out_px * 3 + 1] = uint8_t(fminf(fmaxf(best_g * 255.0f + 0.5f, 0.0f), 255.0f));
+                out_rgb_u8[out_px * 3 + 2] = uint8_t(fminf(fmaxf(best_b * 255.0f + 0.5f, 0.0f), 255.0f));
+            } else {
+                float d_m = (best_z < 1e8f) ? (best_z * 0.01f) : 0.0f;
+                if (max_depth_m > 0.0f) {
+                    d_m = fminf(fmaxf(d_m, 0.0f), max_depth_m);
+                }
+                __half2 h01 = __halves2half2(__float2half(best_r), __float2half(best_g));
+                __half2 h23 = __halves2half2(__float2half(best_b), __float2half(d_m));
+                uint2 packed;
+                packed.x = *reinterpret_cast<const unsigned int*>(&h01);
+                packed.y = *reinterpret_cast<const unsigned int*>(&h23);
+                __stcs(reinterpret_cast<uint2*>(out_rgbd_f16) + out_px, packed);
+            }
+        }
+    }
+}
+
+
+__device__ __noinline__ float shadow_v5(const SpatialRTCam& cam, float best_z, int px, int py,
+                                       int W, int H, const float3* s_casters) {
+    float inv_focal = 1.0f / cam.focal;
+    float rx = (float(px) + 0.5f - 0.5f * float(W)) * inv_focal;
+    float ry = (0.5f * float(H) - (float(py) + 0.5f)) * inv_focal;
+    float3 w_pt = make_float3(
+        cam.eye[0] + best_z * (cam.fwd[0] + rx * cam.right[0] + ry * cam.up[0]),
+        cam.eye[1] + best_z * (cam.fwd[1] + rx * cam.right[1] + ry * cam.up[1]),
+        cam.eye[2] + best_z * (cam.fwd[2] + rx * cam.right[2] + ry * cam.up[2])
+    );
+    float sh_atten = 1.0f;
+    const float caster_rad[4] = {9.5f, 7.5f, 6.8f, 5.2f};
+    #pragma unroll
+    for (int ci = 0; ci < 4; ++ci) {
+        float3 cp = s_casters[ci];
+        float dz_c = cp.z - w_pt.z;
+        if (dz_c > -1.5f && dz_c < 55.0f) {
+            float dz_pos = fmaxf(dz_c, 0.0f);
+            float dx = w_pt.x - (cp.x + 0.22f * dz_pos);
+            float dy = w_pt.y - (cp.y + 0.16f * dz_pos);
+            float r_eff = caster_rad[ci] + 0.14f * dz_pos;
+            float d2 = (dx * dx + dy * dy) / (r_eff * r_eff);
+            if (d2 < 1.8f) {
+                float strength = (ci == 3 ? 0.34f : 0.22f) * expf(-1.6f * d2) / (1.0f + 0.03f * dz_pos);
+                sh_atten *= (1.0f - strength);
+            }
+        }
+    }
+    return sh_atten;
+}
+
+template<bool Mesh, bool has_tabletop, class TileIdxT>
+__global__ __launch_bounds__(256, 3) void k_raster_gbuffer_v5(
+    const uint2* __restrict__ bg_rgbd_u2,
+    const SpatialRTCam* __restrict__ cams,
+    const float* __restrict__ poses,
+    const int* __restrict__ tris,
+    const SpatialRTProjVert* __restrict__ pv_all,
+    const int* __restrict__ tile_counts,
+    const void* __restrict__ tile_lists,
+    const float* __restrict__ world_table_dr,
+    uint8_t* __restrict__ out_rgb_u8,
+    __half* __restrict__ out_rgbd_f16,
+    int N_cams,
+    int V,
+    int T,
+    int L,
+    int W,
+    int H,
+    int tiles_x,
+    int tiles_y,
+    int max_tile_tris,
+    int mode,
+    const __grid_constant__ MaterialV5 material, const __grid_constant__ RasterArgsV5 opt
+) {
+    __shared__ SharedV5 s_tris;
+    __shared__ float3 s_casters[4];
+
+    int num_tiles = tiles_x * tiles_y;
+    int flat_blk = int(blockIdx.x);
+    int cam_i = flat_blk / num_tiles;
+    int tile_idx = flat_blk - cam_i * num_tiles;
+    if (cam_i >= N_cams) return;
+
+    int tx = tile_idx % tiles_x;
+    int ty = tile_idx / tiles_x;
+    int px = tx * SPATIALRT_TILE_SZ + threadIdx.x;
+    int py = ty * SPATIALRT_TILE_SZ + threadIdx.y;
+    int lin_tid = threadIdx.y * SPATIALRT_TILE_SZ + threadIdx.x;
+    bool valid_px = (px < W && py < H);
+
+    const SpatialRTCam& cam = cams[cam_i];
+    int world_i = cam.world_idx;
+    int bg_i = cam.bg_idx;
+    size_t flat_tile = size_t(cam_i) * num_tiles + tile_idx;
+    int count = (V > 0 && T > 0) ? tile_counts[flat_tile] : 0;
+
+    // Fast path for empty background tiles without 4-caster contact shadow: pure 64-bit __ldg -> __stcs copy
+    if (count == 0 && L < 12 && mode == 1) {
+        if (valid_px) {
+            size_t bg_px = (size_t(bg_i) * H + py) * W + px;
+            size_t out_px = (size_t(cam_i) * H + py) * W + px;
+            __stcs(reinterpret_cast<uint2*>(out_rgbd_f16) + out_px, __ldg(bg_rgbd_u2 + bg_px));
+        }
+        return;
+    }
+
+    if (L >= 12) {
+        if (lin_tid < 4) {
+            const int caster_ids[4] = {0, 6, 8, 11};
+            const float* ctf = poses + (size_t(world_i) * L + caster_ids[lin_tid]) * 7;
+            s_casters[lin_tid] = make_float3(ctf[0], ctf[1], ctf[2]);
+        }
+        __syncthreads();
+    }
+
+    uint2 bg_u2 = make_uint2(0u, 0u);
+    float best_r = 0.0f, best_g = 0.0f, best_b = 0.0f;
+    float best_z = CUDART_INF_F;
+    float best_mat = 0.0f;
+    bool modified = false;
+
+    if (valid_px) {
+        size_t bg_px_off = (size_t(bg_i) * H + py) * W + px;
+        bg_u2 = __ldg(bg_rgbd_u2 + bg_px_off);
+        float bg_dm = __high2float(*reinterpret_cast<const __half2*>(&bg_u2.y));
+        if (bg_dm > 0.f) best_z = bg_dm * 100.f;
+    }
+
+    if (count && raster_tile_v5<Mesh>(s_tris,pv_all+size_t(cam_i)*V,tris,static_cast<const TileIdxT*>(tile_lists),false,flat_tile,count,
+                                 max_tile_tris,T,px,py,valid_px,cam,material,opt,best_z,best_r,best_g,best_b,best_mat))
+        modified = true;
+
+    if (!valid_px) return;
+
+    if (!modified) {
+        float2 rg = __half22float2(*reinterpret_cast<const __half2*>(&bg_u2.x));
+        best_r = rg.x;
+        best_g = rg.y;
+        best_b = __low2float(*reinterpret_cast<const __half2*>(&bg_u2.y));
+        if (L >= 12 && best_z < 380.0f) {
+            float sh_atten = shadow_v5(cam,best_z,px,py,W,H,s_casters);
+            if (sh_atten < 0.9999f) {
+                best_r *= sh_atten;
+                best_g *= sh_atten;
+                best_b *= (sh_atten * 0.98f + 0.02f);
+                modified = true;
+            }
+        }
+    }
+
+    if (has_tabletop && best_mat < -1.5f && best_z < 1e7f) {
+        float inv_focal = 1.0f / cam.focal;
+        float rx_o = (float(px) + 0.5f - 0.5f * float(W)) * inv_focal;
+        float ry_o = (0.5f * float(H) - (float(py) + 0.5f)) * inv_focal;
+        float3 hit_w = make_float3(
+            cam.eye[0] + best_z * (cam.fwd[0] + rx_o * cam.right[0] + ry_o * cam.up[0]),
+            cam.eye[1] + best_z * (cam.fwd[1] + rx_o * cam.right[1] + ry_o * cam.up[1]),
+            cam.eye[2] + best_z * (cam.fwd[2] + rx_o * cam.right[2] + ry_o * cam.up[2])
+        );
+        float3 oak_c = tabletop_v5(hit_w,world_i,L,poses,world_table_dr);
+        best_r = oak_c.x;
+        best_g = oak_c.y;
+        best_b = oak_c.z;
+        modified = true;
+    }
+
+    size_t out_px = (size_t(cam_i) * H + py) * W + px;
+    if (mode == 0) {
+        out_rgb_u8[out_px * 3 + 0] = uint8_t(fminf(fmaxf(best_r * 255.0f + 0.5f, 0.0f), 255.0f));
+        out_rgb_u8[out_px * 3 + 1] = uint8_t(fminf(fmaxf(best_g * 255.0f + 0.5f, 0.0f), 255.0f));
+        out_rgb_u8[out_px * 3 + 2] = uint8_t(fminf(fmaxf(best_b * 255.0f + 0.5f, 0.0f), 255.0f));
+    } else if (!modified) {
+        __stcs(reinterpret_cast<uint2*>(out_rgbd_f16) + out_px, bg_u2);
+    } else {
+        float d_m = (best_z < 1e8f) ? (best_z * 0.01f) : 0.0f;
+        __half2 h01 = __halves2half2(__float2half(best_r), __float2half(best_g));
+        __half2 h23 = __halves2half2(__float2half(best_b), __float2half(d_m));
+        uint2 packed;
+        packed.x = *reinterpret_cast<const unsigned int*>(&h01);
+        packed.y = *reinterpret_cast<const unsigned int*>(&h23);
+        __stcs(reinterpret_cast<uint2*>(out_rgbd_f16) + out_px, packed);
+    }
+}
+
+#undef V5_INLINE
+
+static bool valid_v5(const SpatialRTOptionsV5* o, int N, int V, int T, int L, int W, int H, int cap,
+                     int u16, int mode, const void* cams, const void* out, const void* poses,
+                     const void* pos, const void* nrm, const void* col, const void* link, const void* tris,
+                     const void* pv, const void* counts, const void* lists) {
+    if (!o || o->bytes < sizeof(*o) || o->version != 5 || o->fill > 1 || o->probe > 1 ||
+        o->shade > 1 || o->cull_default > 2 || !o->guard_error || !cams || !out ||
+        W <= 0 || H <= 0 || W > (1<<21) || H > (1<<21) || N <= 0 || N > INT_MAX-128 ||
+        V < 0 || V > INT_MAX/4 || T < 0 || T > INT_MAX/3 || L < 0 || cap <= 0 ||
+        (u16 && T > 32768) || mode < 0 || mode > 1) return false;
+    size_t tiles = size_t((W+15)/16)*((H+15)/16);
+    if (tiles > INT_MAX/N || size_t(N)*T > INT_MAX || size_t(N)*V > size_t(INT_MAX)*256 ||
+        (o->queue_capacity && (!o->queue || !o->count || o->queue_capacity > INT_MAX))) return false;
+    if ((o->uv || o->layer || o->link_layer || o->raw_tex || o->srgb_tex) &&
+        !(o->uv && o->layer && o->link_layer && o->raw_tex && o->srgb_tex)) return false;
+    return !T || (V && L && poses && pos && nrm && col && link && tris && pv && counts && lists);
+}
+
+static int launch_dynamic_v5(BinV5 bin, int N, const float* pos, const float* nrm, const float* poses,
+                             const SpatialRTCam* cams, SpatialRTProjVert* pv, MaterialV5 m,
+                             const SpatialRTOptionsV5& opt, cudaStream_t stream) {
+    cudaError_t err = cudaMemsetAsync(bin.counts,0,size_t(N)*bin.tiles*sizeof(int),stream);
+    if (err) return int(err);
+    bool macro = bin.tiles > 64 && opt.queue_capacity;
+    if (macro) {
+        err = cudaMemsetAsync(opt.count,0,sizeof(unsigned),stream);
+        if (err) return int(err);
+    }
+    unsigned blocks = unsigned((size_t(N)*bin.V+255)/256);
+    #define PROJECT_V5(DR,TEX) k_project_and_shade_verts_v5<DR,TEX><<<blocks,256,0,stream>>>( \
+        pos,nrm,m.col,m.link,poses,cams,m.mat,m.light,pv,N,bin.V,m.L,m.exposure,opt.link_layer)
+    if (m.mat || m.light) {
+        if (opt.uv) { PROJECT_V5(true,true); } else { PROJECT_V5(true,false); }
+    } else {
+        if (opt.uv) { PROJECT_V5(false,true); } else { PROJECT_V5(false,false); }
+    }
+    #undef PROJECT_V5
+    unsigned total = N*bin.T, threads = total < 8192 ? 128 : 256;
+    RasterArgsV5 args(opt);
+    MacroQueueV5 q{static_cast<MacroTriDescV5*>(opt.queue),opt.count,opt.queue_capacity,opt.threshold};
+    #define BIN_V5(TYPE, MACRO) k_bin_triangles_v5<TYPE,MACRO><<<(total+threads-1)/threads,threads,0,stream>>>(bin,total,args,q)
+    if (bin.u16) {
+        if (macro) { BIN_V5(uint16_t,true); } else { BIN_V5(uint16_t,false); }
+    } else {
+        if (macro) { BIN_V5(int,true); } else { BIN_V5(int,false); }
+    }
+    #undef BIN_V5
+    if (macro) {
+        if (bin.u16) k_bin_macro_triangles_v5<uint16_t><<<256,128,0,stream>>>(bin,args,q);
+        else k_bin_macro_triangles_v5<int><<<256,128,0,stream>>>(bin,args,q);
+    }
+    return int(cudaGetLastError());
+}
+
+
+SPATIALRT_API int spatialrt_cuda_render_lightfield_v5_batch(
+    const float* v_pos,
+    const float* v_nrm,
+    const float* v_col,
+    const int* v_link,
+    const int* tris,
+    const float* probes_pos_cm,
+    const uint8_t* probes_rgb,
+    const float* probes_rad_cm,
+    const void* probes_rad_f16,
+    unsigned long long probe_rgb_tex_layered,
+    unsigned long long legacy_rgb_texture,
+    const float* poses,
+    const float* cam_deg,
+    const float* cam_intrinsics_dr,
+    const float* link_mat_dr,
+    const float* world_light_dr,
+    const float* world_table_dr,
+    SpatialRTCam* cam_scratch,
+    SpatialRTProjVert* pv_scratch,
+    int* tile_counts_scratch,
+    void* tile_lists_scratch,
+    void* out_frames,
+    int P,
+    int S,
+    int N_cams,
+    int V,
+    int T,
+    int L,
+    int W,
+    int H,
+    int max_tile_tris,
+    int tile_list_is_u16,
+    int has_tabletop,
+    int cams_prebuilt,
+    float fov_deg,
+    float exp_scale,
+    float max_depth_m,
+    int shadow_mode,
+    int mode,
+    int cams_per_world,
+    const SpatialRTOptionsV5* opt,
+    void* stream_ptr
+) {
+    if (!valid_v5(opt,N_cams,V,T,L,W,H,max_tile_tris,tile_list_is_u16,mode,cam_scratch,out_frames,
+                  poses,v_pos,v_nrm,v_col,v_link,tris,pv_scratch,tile_counts_scratch,tile_lists_scratch))
+        return int(cudaErrorInvalidValue);
+    if ((shadow_mode && L >= 2 && !poses) || !probes_pos_cm || P <= 0 || P > INT_MAX/6 || S <= 0 || S > 32768 ||
+        (!cams_prebuilt && !cam_deg) || (!(probe_rgb_tex_layered && probes_rad_f16) &&
+        (!probes_rad_cm || !probes_rgb))) return int(cudaErrorInvalidValue);
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    int tiles_x = (W + SPATIALRT_TILE_SZ - 1) / SPATIALRT_TILE_SZ;
+    int tiles_y = (H + SPATIALRT_TILE_SZ - 1) / SPATIALRT_TILE_SZ;
+    int num_tiles = tiles_x * tiles_y;
+    int k_cams = (cams_per_world > 1) ? cams_per_world : 1;
+    bool has_dynamic = (V > 0 && T > 0);
+    if (!cams_prebuilt) {
+        unsigned int cam_blks = static_cast<unsigned int>((N_cams + 127) / 128);
+        if (cam_intrinsics_dr != nullptr) {
+            k_build_cameras<true><<<cam_blks, 128, 0, stream>>>(
+                cam_deg, nullptr, cam_intrinsics_dr, cam_scratch, N_cams, W, H, fov_deg, k_cams
+            );
+        } else {
+            k_build_cameras<false><<<cam_blks, 128, 0, stream>>>(
+                cam_deg, nullptr, nullptr, cam_scratch, N_cams, W, H, fov_deg, k_cams
+            );
+        }
+    }
+
+    MaterialV5 m{v_col,v_link,link_mat_dr,world_light_dr,exp_scale,L};
+    if (has_dynamic) {
+        BinV5 bin{tris,pv_scratch,tile_counts_scratch,tile_lists_scratch,V,T,W,H,tiles_x,num_tiles,
+                  max_tile_tris,bool(tile_list_is_u16)};
+        int err = launch_dynamic_v5(bin,N_cams,v_pos,v_nrm,poses,cam_scratch,pv_scratch,m,*opt,stream);
+        if (err) return err;
+    }
+    const int target_blocks = N_cams <= 4 ? 8192 : 4096;
+    int groups_per_camera = min(num_tiles, 1 + (target_blocks - 1) / N_cams);
+    int tiles_per_group = 1 + (num_tiles - 1) / groups_per_camera;
+    int num_groups = 1 + (num_tiles - 1) / tiles_per_group;
+    dim3 blk_r(SPATIALRT_TILE_SZ, SPATIALRT_TILE_SZ, 1);
+    dim3 grd_r(uint32_t(num_groups) * uint32_t(N_cams), 1, 1);
+
+    bool use_tex = (probe_rgb_tex_layered != 0 && probes_rad_f16 != nullptr);
+    uint8_t* out_u8 = (mode == 0) ? reinterpret_cast<uint8_t*>(out_frames) : nullptr;
+    __half* out_f16 = (mode == 1) ? reinterpret_cast<__half*>(out_frames) : nullptr;
+
+    #define LF_IMPL_V5(DYN, TEX, MESH, TABLE) \
+        k_raster_lightfield_tiles_v5<DYN, TEX, MESH, TABLE><<<grd_r, blk_r, 0, stream>>>( \
+            probes_pos_cm, probes_rgb, probes_rad_cm, \
+            reinterpret_cast<const __half*>(probes_rad_f16), \
+            cudaTextureObject_t(probe_rgb_tex_layered), \
+            cudaTextureObject_t(legacy_rgb_texture), \
+            cam_scratch, poses, tris, pv_scratch, tile_counts_scratch, \
+            tile_lists_scratch, world_table_dr, \
+            out_u8, out_f16, P, S, N_cams, V, L, W, H, tiles_x, tiles_y, \
+            max_tile_tris, max_depth_m, shadow_mode, mode, tiles_per_group, num_groups, T, tile_list_is_u16, m, RasterArgsV5(*opt) \
+        )
+
+    #define LAUNCH_LF_V5(DYN,TEX,MESH) \
+        if (DYN && has_tabletop) { LF_IMPL_V5(DYN,TEX,MESH,true); } else { LF_IMPL_V5(DYN,TEX,MESH,false); }
+    if (!has_dynamic) {
+        if (use_tex) { LF_IMPL_V5(false,true,false,false); } else { LF_IMPL_V5(false,false,false,false); }
+    } else if (opt->uv) {
+        if (use_tex) { LAUNCH_LF_V5(true,true,true); } else { LAUNCH_LF_V5(true,false,true); }
+    } else {
+        if (use_tex) { LAUNCH_LF_V5(true,true,false); } else { LAUNCH_LF_V5(true,false,false); }
+    }
+    #undef LAUNCH_LF_V5
+    #undef LF_IMPL_V5
+    return int(cudaGetLastError());
+}
+
+SPATIALRT_API int spatialrt_cuda_render_gbuffer_v5_batch(
+    const float* v_pos,
+    const float* v_nrm,
+    const float* v_col,
+    const int* v_link,
+    const int* tris,
+    const void* bg_rgbd_f16,
+    const float* poses,
+    const float* cam_deg,
+    const int* bg_indices,
+    const float* link_mat_dr,
+    const float* world_light_dr,
+    const float* world_table_dr,
+    SpatialRTCam* cam_scratch,
+    SpatialRTProjVert* pv_scratch,
+    int* tile_counts_scratch,
+    void* tile_lists_scratch,
+    void* out_frames,
+    int N_cams,
+    int V,
+    int T,
+    int L,
+    int W,
+    int H,
+    int max_tile_tris,
+    int tile_list_is_u16,
+    int has_tabletop,
+    float fov_deg,
+    float exp_scale,
+    int mode,
+    int cams_per_world,
+    const SpatialRTOptionsV5* opt,
+    void* stream_ptr
+) {
+    if (!valid_v5(opt,N_cams,V,T,L,W,H,max_tile_tris,tile_list_is_u16,mode,cam_scratch,out_frames,
+                  poses,v_pos,v_nrm,v_col,v_link,tris,pv_scratch,tile_counts_scratch,tile_lists_scratch))
+        return int(cudaErrorInvalidValue);
+    if (!bg_rgbd_f16 || !cam_deg || (L >= 12 && !poses)) return int(cudaErrorInvalidValue);
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    int tiles_x = (W + SPATIALRT_TILE_SZ - 1) / SPATIALRT_TILE_SZ;
+    int tiles_y = (H + SPATIALRT_TILE_SZ - 1) / SPATIALRT_TILE_SZ;
+    int num_tiles = tiles_x * tiles_y;
+    int k_cams = (cams_per_world > 1) ? cams_per_world : 1;
+    bool has_dynamic = (V > 0 && T > 0);
+    k_build_cameras<false><<<static_cast<unsigned int>((N_cams + 127) / 128), 128, 0, stream>>>(
+        cam_deg, bg_indices, nullptr, cam_scratch, N_cams, W, H, fov_deg, k_cams
+    );
+
+    MaterialV5 m{v_col,v_link,link_mat_dr,world_light_dr,exp_scale,L};
+    if (has_dynamic) {
+        BinV5 bin{tris,pv_scratch,tile_counts_scratch,tile_lists_scratch,V,T,W,H,tiles_x,num_tiles,
+                  max_tile_tris,bool(tile_list_is_u16)};
+        int err = launch_dynamic_v5(bin,N_cams,v_pos,v_nrm,poses,cam_scratch,pv_scratch,m,*opt,stream);
+        if (err) return err;
+    }
+    dim3 blk_r(SPATIALRT_TILE_SZ, SPATIALRT_TILE_SZ, 1);
+    dim3 grd_r(uint32_t(num_tiles) * uint32_t(N_cams), 1, 1);
+    uint8_t* out_u8 = (mode == 0) ? reinterpret_cast<uint8_t*>(out_frames) : nullptr;
+    __half* out_f16 = (mode == 1) ? reinterpret_cast<__half*>(out_frames) : nullptr;
+
+    #define GB_IMPL_V5(MESH,TABLE,IDX) \
+        k_raster_gbuffer_v5<MESH,TABLE,IDX><<<grd_r, blk_r, 0, stream>>>( \
+            reinterpret_cast<const uint2*>(bg_rgbd_f16), cam_scratch, poses, tris, pv_scratch, \
+            tile_counts_scratch, tile_lists_scratch, world_table_dr, \
+            out_u8, out_f16, N_cams, V, T, L, W, H, tiles_x, tiles_y, max_tile_tris, mode, m, RasterArgsV5(*opt) \
+        )
+
+    #define LAUNCH_GB_V5(MESH,TABLE) \
+        if (tile_list_is_u16) { GB_IMPL_V5(MESH,TABLE,uint16_t); } else { GB_IMPL_V5(MESH,TABLE,int); }
+    if (opt->uv) {
+        if (has_tabletop) { LAUNCH_GB_V5(true,true); } else { LAUNCH_GB_V5(true,false); }
+    } else {
+        if (has_tabletop) { LAUNCH_GB_V5(false,true); } else { LAUNCH_GB_V5(false,false); }
+    }
+    #undef GB_IMPL_V5
+    #undef LAUNCH_GB_V5
+    return int(cudaGetLastError());
+}

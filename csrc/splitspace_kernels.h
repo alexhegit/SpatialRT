@@ -408,3 +408,107 @@ SPATIALRT_API int spatialrt_cuda_render_gbuffer_v4_batch(
     int cams_per_world,
     void* stream_ptr
 );
+
+// CG-Pro v5. Natural x64 host layout. Device pointers except the reserved bin plan.
+struct SpatialRTOptionsV5 {
+    uint32_t bytes, version;                  // sizeof(SpatialRTOptionsV5), 5
+    uint32_t fill, probe, shade;              // GL/D3D, nearest/cluster, compat/GGX
+    uint32_t cull_default;                    // 0 both, 1 back, 2 front
+    uint32_t threshold, queue_capacity;       // default threshold 16, capacity in records
+    const float* uv;
+    const int32_t* layer;
+    const uint8_t* cull;
+    const int32_t* link_layer;
+    uint64_t raw_tex, srgb_tex;
+    void* queue;
+    uint32_t* count;
+    uint32_t* guard_error;                    // sticky across chunks, clear before frame
+    void* bin_plan;                            // nullable
+};
+
+SPATIALRT_API int spatialrt_cuda_create_mesh_tex_v5(
+    const uint8_t* rgba_device, int w, int h, int layers, int wrap, int linear,
+    uint64_t* array_out, uint64_t* raw_out, uint64_t* srgb_out, void* stream);
+SPATIALRT_API int spatialrt_cuda_destroy_mesh_tex_v5(uint64_t array_handle, uint64_t raw, uint64_t srgb);
+
+// Mode B v5: Strictly general 6-DoF Spherical Light-Field + Dynamic Mesh SplitSpace Operator.
+SPATIALRT_API int spatialrt_cuda_render_lightfield_v5_batch(
+    const float* v_pos,
+    const float* v_nrm,
+    const float* v_col,
+    const int* v_link,
+    const int* tris,
+    const float* probes_pos_cm,
+    const uint8_t* probes_rgb,
+    const float* probes_rad_cm,
+    const void* probes_rad_f16,
+    unsigned long long probe_rgb_tex_layered,
+    unsigned long long legacy_rgb_texture,
+    const float* poses,
+    const float* cam_deg,
+    const float* cam_intrinsics_dr,
+    const float* link_mat_dr,
+    const float* world_light_dr,
+    const float* world_table_dr,
+    SpatialRTCam* cam_scratch,
+    SpatialRTProjVert* pv_scratch,
+    int* tile_counts_scratch,
+    void* tile_lists_scratch,
+    void* out_frames,
+    int P,
+    int S,
+    int N_cams,
+    int V,
+    int T,
+    int L,
+    int W,
+    int H,
+    int max_tile_tris,
+    int tile_list_is_u16,
+    int has_tabletop,
+    int cams_prebuilt,
+    float fov_deg,
+    float exp_scale,
+    float max_depth_m,
+    int shadow_mode,
+    int mode,
+    int cams_per_world,
+    const SpatialRTOptionsV5* opt,
+    void* stream_ptr
+);
+
+// Mode A v5: Strictly general Live G-Buffer SplitSpace Compositor.
+SPATIALRT_API int spatialrt_cuda_render_gbuffer_v5_batch(
+    const float* v_pos,
+    const float* v_nrm,
+    const float* v_col,
+    const int* v_link,
+    const int* tris,
+    const void* bg_rgbd_f16,
+    const float* poses,
+    const float* cam_deg,
+    const int* bg_indices,
+    const float* link_mat_dr,
+    const float* world_light_dr,
+    const float* world_table_dr,
+    SpatialRTCam* cam_scratch,
+    SpatialRTProjVert* pv_scratch,
+    int* tile_counts_scratch,
+    void* tile_lists_scratch,
+    void* out_frames,
+    int N_cams,
+    int V,
+    int T,
+    int L,
+    int W,
+    int H,
+    int max_tile_tris,
+    int tile_list_is_u16,
+    int has_tabletop,
+    float fov_deg,
+    float exp_scale,
+    int mode,
+    int cams_per_world,
+    const SpatialRTOptionsV5* opt,
+    void* stream_ptr
+);
