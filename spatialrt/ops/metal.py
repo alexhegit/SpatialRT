@@ -28,6 +28,7 @@ from .splitspace import (
     SplitSpaceCameraCfg,
     SplitSpaceSensor,
     _CameraDataCompat,
+    _validate_positive_int,
 )
 
 
@@ -154,8 +155,8 @@ class MetalSplitSpaceSensor(SplitSpaceSensor):
             raise NotImplementedError("VisualDRCfg is currently supported on the CUDA backend only.")
         self.visual_dr = None
         self.cfg = cfg
-        self.num_envs = int(num_envs)
-        self.cams_per_world = max(1, int(cfg.cams_per_world))
+        self.num_envs = _validate_positive_int("num_envs", num_envs)
+        self.cams_per_world = _validate_positive_int("cfg.cams_per_world", cfg.cams_per_world)
         self.num_worlds = max(1, (self.num_envs + self.cams_per_world - 1) // self.cams_per_world)
         self.dev = torch.device("cpu")
         self._native = _MetalNative()
@@ -260,14 +261,22 @@ class MetalSplitSpaceSensor(SplitSpaceSensor):
         cams_per_world: int | None = None,
     ) -> torch.Tensor:
         """Runs Metal compute with `[N,6]` cameras and optional `[N/K,L,7]` LH poses."""
-        cam_np = _np_array(cam_deg_gpu, np.float32).reshape(-1, 6)
+        cam_np = _np_array(cam_deg_gpu, np.float32)
+        if cam_np.ndim != 2 or cam_np.shape[1] != 6 or cam_np.shape[0] < 1:
+            raise ValueError(f"cam_deg_gpu must have shape (N_cams, 6) with N_cams >= 1, got {cam_np.shape}")
         n_cams = int(cam_np.shape[0])
         if n_cams > self.num_envs:
             raise ValueError(f"Requested n_cams={n_cams} > max_envs={self.num_envs}")
-        k_cams = max(1, int(cams_per_world if cams_per_world is not None else self.cams_per_world))
+        k_cams = self.cams_per_world if cams_per_world is None else _validate_positive_int("cams_per_world", cams_per_world)
         has_dyn = self._has_user_dyn and lh_poses_gpu is not None
         expected_worlds = (n_cams + k_cams - 1) // k_cams
-        poses_np = _np_array(lh_poses_gpu if has_dyn else self._dummy_lh_poses[:expected_worlds], np.float32)
+        if has_dyn:
+            poses_np = _np_array(lh_poses_gpu, np.float32)
+        elif expected_worlds <= self._dummy_lh_poses.shape[0]:
+            poses_np = _np_array(self._dummy_lh_poses[:expected_worlds], np.float32)
+        else:
+            dummy = self._dummy_lh_poses[:1].expand(expected_worlds, self.num_links, 7)
+            poses_np = _np_array(dummy, np.float32)
         if poses_np.shape != (expected_worlds, self.num_links, 7):
             raise ValueError(
                 f"Expected poses {(expected_worlds, self.num_links, 7)}, got {poses_np.shape}"
@@ -307,19 +316,48 @@ class MetalSplitSpaceSensor(SplitSpaceSensor):
         return_clean: bool = False,
     ) -> torch.Tensor:
         """Renders `[N_cams, H, W, 4]` FP16 RGB-D in shared Metal memory from right-handed meter poses."""
-        cam_deg = self.convert_rh_cam_to_cuda_deg(base_pos_w, base_quat_wxyz, env_origins)
+        k_cams = self.cams_per_world if cams_per_world is None else _validate_positive_int("cams_per_world", cams_per_world)
+        cam_deg = self.convert_rh_cam_to_cuda_deg(base_pos_w, base_quat_wxyz, env_origins, cams_per_world=k_cams)
+        n_cams = int(cam_deg.shape[0])
+        if n_cams > self.num_envs:
+            raise ValueError(f"Requested n_cams={n_cams} > max_envs={self.num_envs}")
+        n_worlds = (n_cams + k_cams - 1) // k_cams
+
         lh_poses = None
         if self._has_user_dyn and preconverted_lh_poses is not None:
             lh_poses = preconverted_lh_poses
         elif self._has_user_dyn and dynamic_link_states_w is not None:
-            w_origins = env_origins
-            k_cams = int(cams_per_world if cams_per_world is not None else self.cams_per_world)
-            if w_origins is not None and w_origins.shape[0] != dynamic_link_states_w.shape[0] and k_cams > 1:
-                w_origins = w_origins[::k_cams]
+            if (
+                not isinstance(dynamic_link_states_w, torch.Tensor)
+                or dynamic_link_states_w.ndim != 3
+                or dynamic_link_states_w.shape[0] != n_worlds
+                or dynamic_link_states_w.shape[1] < self.num_links
+                or dynamic_link_states_w.shape[2] < 7
+            ):
+                shape_desc = (
+                    tuple(dynamic_link_states_w.shape)
+                    if isinstance(dynamic_link_states_w, torch.Tensor)
+                    else type(dynamic_link_states_w).__name__
+                )
+                raise ValueError(
+                    f"dynamic_link_states_w must have shape ({n_worlds}, L>={self.num_links}, F>=7) for "
+                    f"N_cams={n_cams}, cams_per_world={k_cams}, got {shape_desc}"
+                )
+            if env_origins is None:
+                w_origins = None
+            elif env_origins.ndim == 1 or env_origins.shape[0] in (1, n_worlds):
+                w_origins = env_origins
+            elif env_origins.shape[0] == n_cams:
+                w_origins = env_origins[::k_cams]
+            else:
+                raise ValueError(
+                    f"env_origins has incompatible shape {tuple(env_origins.shape)} for "
+                    f"N_cams={n_cams}, N_worlds={n_worlds}, cams_per_world={k_cams}; "
+                    f"expected (3,), (1, 3), ({n_worlds}, 3), or ({n_cams}, 3)."
+                )
             lh_poses = self.convert_rh_links_to_cuda(dynamic_link_states_w[:, : self.num_links, :7], w_origins)
 
-        n_cams = int(cam_deg.shape[0])
-        obs_buf = self.render_raw_metal(cam_deg, lh_poses_gpu=lh_poses, rgbd=True, cams_per_world=cams_per_world)
+        obs_buf = self.render_raw_metal(cam_deg, lh_poses_gpu=lh_poses, rgbd=True, cams_per_world=k_cams)
         clean_buf = self.out_rgbd_f16[:n_cams] if hasattr(self, "out_rgbd_f16") else obs_buf
         max_d = float(self.cfg.max_depth_m)
 
@@ -384,10 +422,10 @@ class MetalGBufferSplitSpaceSensor(GBufferSplitSpaceSensor):
         self.num_links = int(md["num_links"])
         self.V = int(md["num_verts"])
         self.T = int(md["num_tris"])
-        self.max_envs = int(max_envs)
+        self.max_envs = _validate_positive_int("max_envs", max_envs)
         self.fov_deg = float(fov_deg)
         self.exposure_scale = float(exposure_scale)
-        self.cams_per_world = max(1, int(cams_per_world))
+        self.cams_per_world = _validate_positive_int("cams_per_world", cams_per_world)
         self.bg_rgb = _np_array(bg_rgb_u8, np.uint8)
         self.bg_depth = _np_array(bg_depth_cm, np.float32)
         if self.bg_rgb.ndim != 4 or self.bg_rgb.shape[-1] != 3:
@@ -413,7 +451,9 @@ class MetalGBufferSplitSpaceSensor(GBufferSplitSpaceSensor):
         bg_indices_gpu: torch.Tensor | np.ndarray | None = None,
         rgbd: bool = True,
     ) -> torch.Tensor:
-        cam_np = _np_array(cam_deg_gpu, np.float32).reshape(-1, 6)
+        cam_np = _np_array(cam_deg_gpu, np.float32)
+        if cam_np.ndim != 2 or cam_np.shape[1] != 6 or cam_np.shape[0] < 1:
+            raise ValueError(f"cam_deg_gpu must have shape (N_cams, 6) with N_cams >= 1, got {cam_np.shape}")
         poses_np = _np_array(lh_poses_gpu, np.float32)
         n_cams = int(cam_np.shape[0])
         if n_cams > self.max_envs:
@@ -422,12 +462,12 @@ class MetalGBufferSplitSpaceSensor(GBufferSplitSpaceSensor):
         if poses_np.shape != (expected_worlds, self.num_links, 7):
             raise ValueError(f"Expected poses {(expected_worlds, self.num_links, 7)}, got {poses_np.shape}")
         bg_idx_np = (
-            _np_array(bg_indices_gpu, np.int32).reshape(-1)
+            _np_array(bg_indices_gpu, np.int32)
             if bg_indices_gpu is not None
             else self.bg_indices[:n_cams]
         )
-        if len(bg_idx_np) != n_cams or np.any(bg_idx_np < 0) or np.any(bg_idx_np >= self.B):
-            raise ValueError("Background indices must contain N values in [0, B).")
+        if bg_idx_np.ndim != 1 or len(bg_idx_np) != n_cams or np.any(bg_idx_np < 0) or np.any(bg_idx_np >= self.B):
+            raise ValueError("Background indices must be 1D with N values in [0, B).")
         out_np = self.out_rgbd_np[:n_cams] if rgbd else self.out_rgb_u8_np[:n_cams]
         with self._lock:
             rc = self._native.lib.spatialrt_metal_render_gbuffer_batch(

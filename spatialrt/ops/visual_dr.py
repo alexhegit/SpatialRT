@@ -355,6 +355,8 @@ class VisualDRController:
         else:
             offsets = torch.arange(self.cams_per_world, dtype=torch.long, device=self.dev)
             c_t = (w_t.unsqueeze(1) * self.cams_per_world + offsets.unsqueeze(0)).reshape(-1)
+            if self.num_cams % self.cams_per_world != 0:
+                c_t = c_t[c_t < self.num_cams]
         return w_t, c_t, c_t, int(w_t.numel()), int(c_t.numel()), False
 
     def reset(

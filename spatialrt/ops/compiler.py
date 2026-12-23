@@ -78,7 +78,11 @@ def _stage_local_tmp(so_file: Path, tag: str) -> Path:
     return so_file
 
 
-def ensure_spatialrt_cuda_lib(device: str | Any = "cuda:0", force_recompile: bool = False) -> Path:
+def ensure_spatialrt_cuda_lib(
+    device: str | Any = "cuda:0",
+    force_recompile: bool = False,
+    skip_prebuilt: bool = False,
+) -> Path:
     """Returns path to compiled `libspatialrt_cuda` matching the active NVIDIA GPU (`sm_80`..`sm_90+`)."""
     import torch
 
@@ -101,14 +105,15 @@ def ensure_spatialrt_cuda_lib(device: str | Any = "cuda:0", force_recompile: boo
     ext = ".dll" if is_windows else ".so"
 
     # 1. Check ahead-of-time CMake prebuilt binary inside `spatialrt/_bin/`
-    for prebuilt_name in (
-        f"libspatialrt_cuda_{arch_compact}{ext}",
-        f"libspatialrt_cuda{ext}",
-        f"spatialrt_cuda{ext}",
-    ):
-        cand = BIN_DIR / prebuilt_name
-        if cand.exists() and not force_recompile:
-            return _stage_local_tmp(cand, f"prebuilt_{arch_compact}")
+    if not force_recompile and not skip_prebuilt:
+        for prebuilt_name in (
+            f"libspatialrt_cuda_{arch_compact}{ext}",
+            f"libspatialrt_cuda{ext}",
+            f"spatialrt_cuda{ext}",
+        ):
+            cand = BIN_DIR / prebuilt_name
+            if cand.exists():
+                return _stage_local_tmp(cand, f"prebuilt_{arch_compact}")
 
     # 2. Check cached nvcc build inside `$SPATIALRT_CACHE_DIR`
     default_cache = Path(tempfile.gettempdir()) / "spatialrt_cuda_cache"
