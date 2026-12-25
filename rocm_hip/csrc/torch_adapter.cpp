@@ -77,8 +77,8 @@ LightfieldAggregates require_lightfield_aggregate_bounds(
         "aggregate checked ABI arithmetic overflow");
     const int64_t tiles = checked_nonnegative_mul(
         tiles_per_camera, N, "aggregate checked ABI arithmetic overflow");
-    TORCH_CHECK(probe_texels <= kMaxProbeTexels && total_pixels <= 67108864 &&
-                    tiles <= 262144,
+    TORCH_CHECK(probe_texels <= kMaxProbeTexels && total_pixels <= 268435456 &&
+                    tiles <= SPATIALRT_MAX_LIGHTFIELD_TILES,
                 "aggregate checked ABI bound exceeded");
     return {probe_texels, total_pixels, tiles};
 }

@@ -1042,7 +1042,7 @@ SPATIALRT_API int spatialrt_hip_render_lightfield_batch_checked(
     const size_t tiles_y = (size_t(d->H) + SPATIALRT_TILE_SZ - 1) / SPATIALRT_TILE_SZ;
     if (!spatialrt_checked_mul(size_t(d->W), size_t(d->H), &image_pixels) ||
         !spatialrt_checked_mul(image_pixels, size_t(d->N_cams), &total_pixels) ||
-        total_pixels > 67108864u ||
+        total_pixels > 268435456u ||
         !spatialrt_checked_mul(size_t(d->S), size_t(d->S), &probe_texels) ||
         !spatialrt_checked_mul(probe_texels, size_t(6), &probe_texels) ||
         !spatialrt_checked_mul(probe_texels, size_t(d->P), &probe_texels) ||
@@ -1050,7 +1050,7 @@ SPATIALRT_API int spatialrt_hip_render_lightfield_batch_checked(
         !spatialrt_checked_mul(probe_texels, size_t(3), &probe_rgb_bytes) ||
         !spatialrt_checked_mul(tiles_x, tiles_y, &tiles_per_camera) ||
         !spatialrt_checked_mul(tiles_per_camera, size_t(d->N_cams), &total_tiles) ||
-        total_tiles > 262144u ||
+        total_tiles > SPATIALRT_MAX_LIGHTFIELD_TILES ||
         !spatialrt_checked_mul(total_pixels, size_t(d->mode == 0 ? 3 : 8), &output_bytes))
         return int(hipErrorInvalidValue);
     if (!spatialrt_required(d->probes_pos_cm, d->probes_pos_cm_elements, size_t(d->P) * 3u) ||

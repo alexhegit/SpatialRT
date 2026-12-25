@@ -125,7 +125,17 @@ def test_workspace_shapes_fail_closed_before_allocation() -> None:
     from rocm_hip import SplitSpaceHipSensor
 
     assert SplitSpaceHipSensor.workspace_shapes(32, 16, 16, 3)["out"] == (32, 16, 16, 4)
-    for args in ((1025, 16, 16, 3), (1, 0, 16, 3), (1, 16, 2049, 3), (1, 16, 16, -1)):
+    # 2^28 pixels / 2^20 tiles: B1024 at 512² is the supported top edge.
+    max_shapes = SplitSpaceHipSensor.workspace_shapes(1024, 512, 512, 3)
+    assert max_shapes["tile_counts"] == (1048576,)
+    assert max_shapes["tile_lists"] == (1048576 * 4096,)
+    for args in (
+        (1025, 16, 16, 3),
+        (1, 0, 16, 3),
+        (1, 16, 2049, 3),
+        (1, 16, 16, -1),
+        (1024, 1024, 1024, 3),  # 2^30 pixels > 2^28
+    ):
         try:
             SplitSpaceHipSensor.workspace_shapes(*args)
         except ValueError:

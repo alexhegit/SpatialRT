@@ -244,11 +244,11 @@ class SplitSpaceHipSensor:
             raise ValueError("height and width must be in [1, 2048]")
         if not 0 <= vertices <= 100000:
             raise ValueError("vertices must be in [0, 100000]")
-        if n * height * width > 67108864:
-            raise ValueError("total pixel bound exceeded")
+        if n * height * width > 268435456:
+            raise ValueError("total pixel bound exceeded (max 268,435,456)")
         tiles = n * ((width + 15) // 16) * ((height + 15) // 16)
-        if tiles > 262144:
-            raise ValueError("tile bound exceeded")
+        if tiles > 1048576:
+            raise ValueError("tile bound exceeded (max 1,048,576 tiles; B1024 at 512²)")
         return {
             "out": (n, height, width, 4),
             "cam_scratch": (n * 80,),

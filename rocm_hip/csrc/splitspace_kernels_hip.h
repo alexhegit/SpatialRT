@@ -27,6 +27,7 @@
 
 #define SPATIALRT_TILE_SZ 16
 #define SPATIALRT_MAX_TILE_TRIS 4096
+#define SPATIALRT_MAX_LIGHTFIELD_TILES 1048576
 
 struct alignas(16) SpatialRTCam {
     float eye[3];
