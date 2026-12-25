@@ -82,6 +82,7 @@ def upstream_cameras_and_link_poses():
     device = torch.device("cuda")
     sensor = object.__new__(SplitSpaceSensor)
     sensor.visual_dr = None
+    sensor.cams_per_world = 2
     sensor._offset_pos = torch.tensor([[0.02, 0.0, 0.01]], device=device)
     sensor._offset_quat = torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=device)
     sensor._basis_fwd = torch.tensor([[1.0, 0.0, 0.0]], device=device)
